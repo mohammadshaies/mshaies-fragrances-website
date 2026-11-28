@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { db, schema, isDatabaseConfigured } from "../db/client.server";
-import { getSupabaseAdmin, getSupabaseClient, isSupabaseConfigured, verifyAdminSession } from "../supabase.server";
+import { getSupabaseAdmin, getSupabaseClient, isSupabaseConfigured, verifyAdminSession, uploadDataUriToSupabaseStorage } from "../supabase.server";
 import { eq } from "drizzle-orm";
 import { serverCache } from "../cache.server";
 import { sanitizeText, validateImageUpload, redactSensitiveData } from "../security/sanitize";
@@ -26,12 +26,23 @@ function parseAccentMetadata(accent: any): { sizes?: string[]; images?: string[]
 
 function mapSupabaseProduct(row: any) {
   const accentMeta = parseAccentMetadata(row.accent);
-  const primaryImage = row.image || accentMeta.images?.[0] || "/product-box.jpg";
-  const resolvedImages = Array.isArray(row.images) && row.images.length > 0
+  const rawPrimaryImage = row.image || accentMeta.images?.[0] || "/product-box.jpg";
+  const rawResolvedImages: string[] = Array.isArray(row.images) && row.images.length > 0
     ? row.images
     : (accentMeta.images && accentMeta.images.length > 0
         ? accentMeta.images
-        : [primaryImage]);
+        : [rawPrimaryImage]);
+
+  // Safeguard: never serialize raw Base64 data URIs into SSR HTML payload
+  const primaryImage =
+    typeof rawPrimaryImage === "string" && rawPrimaryImage.startsWith("data:")
+      ? `/api/product-image/${encodeURIComponent(row.id)}?index=0`
+      : rawPrimaryImage;
+  const resolvedImages = rawResolvedImages.map((img, idx) =>
+    typeof img === "string" && img.startsWith("data:")
+      ? `/api/product-image/${encodeURIComponent(row.id)}?index=${idx}`
+      : img
+  );
 
   return {
     id: row.id,
@@ -230,6 +241,25 @@ export const saveProductServerFn = createServerFn({ method: "POST" })
       ? sanitizeText(data.product.id, 120).replace(/[^a-zA-Z0-9_-]/g, "")
       : cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
+    // Upload any Base64 data:image/... URIs to Supabase Storage CDN so DB & SSR stay ultra-lightweight
+    const cdnPrimaryImage = await uploadDataUriToSupabaseStorage(
+      primaryImgCheck.sanitized,
+      `products/${prodId}/primary`
+    );
+    const cdnGallery: string[] = [];
+    for (let i = 0; i < sanitizedGallery.length; i++) {
+      const rawGalleryImg = sanitizedGallery[i];
+      if (rawGalleryImg === primaryImgCheck.sanitized) {
+        cdnGallery.push(cdnPrimaryImage);
+      } else {
+        const uploadedUrl = await uploadDataUriToSupabaseStorage(
+          rawGalleryImg,
+          `products/${prodId}/gallery-${i}`
+        );
+        cdnGallery.push(uploadedUrl);
+      }
+    }
+
     const productRecord = {
       ...data.product,
       id: prodId,
@@ -244,8 +274,8 @@ export const saveProductServerFn = createServerFn({ method: "POST" })
       description: data.product.description ? sanitizeText(data.product.description, 3000) : "",
       inspiredBy: data.product.inspiredBy ? sanitizeText(data.product.inspiredBy, 160) : null,
       batchNumber: data.product.batchNumber ? sanitizeText(data.product.batchNumber, 60) : "MSH-2026-B1",
-      image: primaryImgCheck.sanitized,
-      images: sanitizedGallery.length > 0 ? sanitizedGallery : [primaryImgCheck.sanitized],
+      image: cdnPrimaryImage,
+      images: cdnGallery.length > 0 ? cdnGallery : [cdnPrimaryImage],
       updatedAt: new Date(),
     };
 

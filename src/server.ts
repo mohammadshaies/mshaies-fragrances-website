@@ -480,6 +480,35 @@ export default {
       const handler = await getServerEntry();
       const rawResponse = await handler.fetch(request, env, ctx);
       const normalized = await normalizeCatastrophicSsrResponse(rawResponse);
+
+      // 6. Edge CDN Cache-Control for Public Storefront HTML GET Requests
+      // Prevents repeat visitors/bots from re-triggering Fast Origin Transfer on every hit
+      const isPublicCatalogPage =
+        (request.method === "GET" || request.method === "HEAD") &&
+        normalized.status === 200 &&
+        !url.pathname.startsWith("/admin") &&
+        !url.pathname.startsWith("/checkout") &&
+        !url.pathname.startsWith("/invoice") &&
+        !url.pathname.startsWith("/_server") &&
+        (normalized.headers.get("content-type") || "").includes("text/html");
+
+      if (isPublicCatalogPage) {
+        const cachedHeaders = new Headers(normalized.headers);
+        cachedHeaders.set(
+          "Cache-Control",
+          "public, max-age=0, s-maxage=60, stale-while-revalidate=600"
+        );
+        return attachSecurityHeaders(
+          new Response(normalized.body, {
+            status: normalized.status,
+            statusText: normalized.statusText,
+            headers: cachedHeaders,
+          }),
+          request,
+          rateLimit.remaining
+        );
+      }
+
       return attachSecurityHeaders(normalized, request, rateLimit.remaining);
     } catch (error) {
       console.error("[Server Exception]", redactSensitiveData(error));

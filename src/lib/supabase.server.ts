@@ -146,3 +146,73 @@ export async function verifyAdminSession(token?: string | null): Promise<{ valid
   // 4. Default: Fail closed
   return { valid: false, error: "Invalid or expired administrative credentials." };
 }
+
+const STORAGE_BUCKET = "store-media";
+let _bucketEnsured = false;
+
+/**
+ * Automatically uploads a Base64 data:image/... URI to Supabase Storage CDN (`store-media`)
+ * and returns its lightweight public HTTPS URL so SSR responses never carry megabytes of Base64.
+ */
+export async function uploadDataUriToSupabaseStorage(
+  dataUri: string | null | undefined,
+  pathPrefix: string
+): Promise<string> {
+  if (!dataUri || typeof dataUri !== "string") return dataUri || "";
+  if (!dataUri.startsWith("data:image/")) return dataUri;
+
+  const client = getSupabaseAdmin();
+  if (!client) return dataUri;
+
+  try {
+    if (!_bucketEnsured) {
+      const { data: buckets } = await client.storage.listBuckets();
+      if (!buckets?.some((b) => b.name === STORAGE_BUCKET)) {
+        await client.storage.createBucket(STORAGE_BUCKET, {
+          public: true,
+          fileSizeLimit: 10 * 1024 * 1024,
+        });
+      }
+      _bucketEnsured = true;
+    }
+
+    const match = dataUri.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (!match) return dataUri;
+    const mime = match[1].toLowerCase();
+    const b64 = match[2];
+    const ext = mime.includes("webp")
+      ? "webp"
+      : mime.includes("png")
+      ? "png"
+      : mime.includes("gif")
+      ? "gif"
+      : "jpg";
+
+    const binaryStr = typeof atob === "function" ? atob(b64) : Buffer.from(b64, "base64").toString("binary");
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+
+    const cleanPrefix = pathPrefix.replace(/[^a-zA-Z0-9/_-]/g, "-");
+    const filePath = `${cleanPrefix}-${Date.now()}.${ext}`;
+
+    const { error: upErr } = await client.storage.from(STORAGE_BUCKET).upload(filePath, bytes, {
+      contentType: mime,
+      upsert: true,
+      cacheControl: "31536000",
+    });
+
+    if (upErr) {
+      console.warn("[uploadDataUriToSupabaseStorage] Upload warning:", upErr.message);
+      return dataUri;
+    }
+
+    const { data: pub } = client.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
+    return pub.publicUrl || dataUri;
+  } catch (err) {
+    console.warn("[uploadDataUriToSupabaseStorage] Exception:", err);
+    return dataUri;
+  }
+}
+

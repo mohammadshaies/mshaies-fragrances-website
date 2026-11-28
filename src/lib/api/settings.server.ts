@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { db, schema, isDatabaseConfigured } from "../db/client.server";
-import { getSupabaseAdmin, getSupabaseClient, isSupabaseConfigured, verifyAdminSession } from "../supabase.server";
+import { getSupabaseAdmin, getSupabaseClient, isSupabaseConfigured, verifyAdminSession, uploadDataUriToSupabaseStorage } from "../supabase.server";
 import { eq } from "drizzle-orm";
 import { serverCache } from "../cache.server";
 
@@ -249,6 +249,39 @@ export const updateSettingsServerFn = createServerFn({ method: "POST" })
     }
 
     const { geminiApiKey, ...safeSettings } = data.settings;
+
+    // Automatically offload any Base64 banner or announcement images to Supabase Storage CDN
+    if (typeof safeSettings.heroBannerImage === "string" && safeSettings.heroBannerImage.startsWith("data:image/")) {
+      safeSettings.heroBannerImage = await uploadDataUriToSupabaseStorage(
+        safeSettings.heroBannerImage,
+        "banners/hero-banner"
+      );
+    }
+    if (
+      typeof safeSettings.announcementBackgroundImage === "string" &&
+      safeSettings.announcementBackgroundImage.startsWith("data:image/")
+    ) {
+      safeSettings.announcementBackgroundImage = await uploadDataUriToSupabaseStorage(
+        safeSettings.announcementBackgroundImage,
+        "banners/announcement-bg"
+      );
+    }
+    if (Array.isArray(safeSettings.promotionalSlides)) {
+      for (let i = 0; i < safeSettings.promotionalSlides.length; i++) {
+        const s = safeSettings.promotionalSlides[i];
+        if (s && typeof s.imageUrl === "string" && s.imageUrl.startsWith("data:image/")) {
+          s.imageUrl = await uploadDataUriToSupabaseStorage(s.imageUrl, `banners/slide-${i}`);
+        }
+      }
+    }
+    if (Array.isArray(safeSettings.announcementItems)) {
+      for (let i = 0; i < safeSettings.announcementItems.length; i++) {
+        const item = safeSettings.announcementItems[i];
+        if (item && typeof item.imageUrl === "string" && item.imageUrl.startsWith("data:image/")) {
+          item.imageUrl = await uploadDataUriToSupabaseStorage(item.imageUrl, `banners/ticker-${i}`);
+        }
+      }
+    }
 
     const supabasePayload: any = {
       id: "default",
