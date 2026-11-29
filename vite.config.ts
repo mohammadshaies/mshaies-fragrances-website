@@ -14,6 +14,19 @@ export default defineConfig({
   },
   nitro: {
     preset: process.env.NITRO_PRESET || (process.env.VERCEL ? "vercel" : undefined),
+    cloudflare: {
+      deployConfig: true,
+      nodeCompat: true,
+      wrangler: {
+        name: "mohammadshaies-mshaies-fragrances-website",
+        compatibility_date: "2026-11-20",
+        workers_dev: false,
+        routes: [
+          { pattern: "mshaiesfragrances.com", custom_domain: true },
+          { pattern: "www.mshaiesfragrances.com", custom_domain: true },
+        ],
+      },
+    },
   },
   vite: {
     build: {
