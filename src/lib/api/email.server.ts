@@ -215,8 +215,225 @@ async function sendViaResend(
   }
 }
 
+function toBase64Utf8(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function wrapBase64(b64: string, width = 76): string {
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += width) {
+    lines.push(b64.slice(i, i + width));
+  }
+  return lines.join("\r\n");
+}
+
+function encodeMimeHeaderUtf8(text: string): string {
+  // Use RFC 2047 Base64 encoding when non-ASCII characters (emojis, PKR symbol, etc.) are present
+  if (/[^\x20-\x7E]/.test(text)) {
+    return `=?UTF-8?B?${toBase64Utf8(text)}?=`;
+  }
+  return text.replace(/[\r\n]+/g, " ").trim();
+}
+
+function extractBareEmail(address: string): string {
+  const match = address.match(/<([^>]+)>/);
+  return (match ? match[1] : address).trim().replace(/[\r\n<>]/g, "");
+}
+
 /**
- * Sends email via Nodemailer SMTP (Gmail or custom server)
+ * Native Cloudflare Workers SMTPS client using `cloudflare:sockets`.
+ * Avoids Nodemailer's Node `tls.connect` incompatibilities on workerd
+ * (IP-based TLS SNI mismatch and unsupported `rejectUnauthorized` option).
+ */
+async function sendViaCloudflareSmtps(opts: {
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  from: string;
+  to: string;
+  replyTo: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<{ sent: boolean; method: string; error?: string } | null> {
+  let connectFn: any = null;
+  try {
+    const cfModName = "cloudflare:sockets";
+    const cfSockets: any = await import(/* @vite-ignore */ cfModName);
+    connectFn = cfSockets?.connect;
+  } catch {
+    // Not running on Cloudflare Workers — let caller fall back to Nodemailer
+    return null;
+  }
+
+  if (typeof connectFn !== "function") {
+    return null;
+  }
+
+  const isGmailHost = opts.host.includes("gmail");
+  const method = isGmailHost ? "gmail-smtp" : "smtp";
+  const useDirectTls = opts.port === 465;
+
+  let socket: any = null;
+  try {
+    socket = connectFn(
+      { hostname: opts.host, port: opts.port },
+      { secureTransport: useDirectTls ? "on" : "starttls" }
+    );
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    let reader = socket.readable.getReader();
+    let writer = socket.writable.getWriter();
+
+    const readReply = async (): Promise<{ code: number; raw: string }> => {
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        if (buf.endsWith("\r\n")) {
+          const lines = buf.split("\r\n").filter((l) => l.length > 0);
+          if (lines.length > 0) {
+            const last = lines[lines.length - 1];
+            // Multi-line SMTP replies use "250-..."; final line uses "250 ..."
+            if (/^\d{3} /.test(last)) {
+              return { code: Number(last.slice(0, 3)), raw: buf.trim() };
+            }
+          }
+        }
+      }
+      const m = buf.match(/^(\d{3})/);
+      return { code: m ? Number(m[1]) : 0, raw: buf.trim() };
+    };
+
+    const sendCmd = async (cmd: string): Promise<{ code: number; raw: string }> => {
+      await writer.write(enc.encode(`${cmd}\r\n`));
+      return readReply();
+    };
+
+    const greet = await readReply();
+    if (greet.code !== 220) {
+      throw new Error(`SMTP greeting failed (${greet.code}): ${greet.raw}`);
+    }
+
+    let ehlo = await sendCmd("EHLO mshaiesfragrances.com");
+    if (ehlo.code !== 250) {
+      throw new Error(`SMTP EHLO failed (${ehlo.code}): ${ehlo.raw}`);
+    }
+
+    if (!useDirectTls) {
+      const startTls = await sendCmd("STARTTLS");
+      if (startTls.code !== 220) {
+        throw new Error(`SMTP STARTTLS failed (${startTls.code}): ${startTls.raw}`);
+      }
+      reader.releaseLock();
+      writer.releaseLock();
+      socket = socket.startTls();
+      reader = socket.readable.getReader();
+      writer = socket.writable.getWriter();
+      ehlo = await sendCmd("EHLO mshaiesfragrances.com");
+      if (ehlo.code !== 250) {
+        throw new Error(`SMTP post-TLS EHLO failed (${ehlo.code}): ${ehlo.raw}`);
+      }
+    }
+
+    const authToken = toBase64Utf8(`\u0000${opts.user}\u0000${opts.pass}`);
+    const auth = await sendCmd(`AUTH PLAIN ${authToken}`);
+    if (auth.code !== 235) {
+      throw new Error(`SMTP AUTH failed (${auth.code}): ${auth.raw}`);
+    }
+
+    const envelopeFrom = extractBareEmail(opts.user);
+    const envelopeTo = extractBareEmail(opts.to);
+
+    const mailFrom = await sendCmd(`MAIL FROM:<${envelopeFrom}>`);
+    if (mailFrom.code !== 250) {
+      throw new Error(`SMTP MAIL FROM failed (${mailFrom.code}): ${mailFrom.raw}`);
+    }
+
+    const rcptTo = await sendCmd(`RCPT TO:<${envelopeTo}>`);
+    if (rcptTo.code !== 250 && rcptTo.code !== 251) {
+      throw new Error(`SMTP RCPT TO failed (${rcptTo.code}): ${rcptTo.raw}`);
+    }
+
+    const dataCmd = await sendCmd("DATA");
+    if (dataCmd.code !== 354) {
+      throw new Error(`SMTP DATA failed (${dataCmd.code}): ${dataCmd.raw}`);
+    }
+
+    const boundary = `----=_Mshaies_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const messageId = `<mshaies-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@mshaiesfragrances.com>`;
+    const mimeLines = [
+      `From: ${opts.from}`,
+      `To: ${envelopeTo}`,
+      `Reply-To: ${extractBareEmail(opts.replyTo)}`,
+      `Subject: ${encodeMimeHeaderUtf8(opts.subject)}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: ${messageId}`,
+      `X-Entity-Ref-ID: mshaies-${Date.now()}`,
+      `MIME-Version: 1.0`,
+      `Content-Type: multipart/alternative; boundary="${boundary}"`,
+      ``,
+      `--${boundary}`,
+      `Content-Type: text/plain; charset="utf-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64(toBase64Utf8(opts.text)),
+      ``,
+      `--${boundary}`,
+      `Content-Type: text/html; charset="utf-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64(toBase64Utf8(opts.html)),
+      ``,
+      `--${boundary}--`,
+      ``,
+      `.`,
+    ];
+
+    await writer.write(enc.encode(mimeLines.join("\r\n") + "\r\n"));
+    const dataResp = await readReply();
+    if (dataResp.code !== 250) {
+      throw new Error(`SMTP message rejected (${dataResp.code}): ${dataResp.raw}`);
+    }
+
+    try {
+      await writer.write(enc.encode("QUIT\r\n"));
+    } catch {}
+
+    return { sent: true, method };
+  } catch (err: any) {
+    console.warn("[Email Service] Cloudflare SMTPS dispatch error:", err?.message || err);
+    let errorMsg = err?.message || "Failed to send email via Cloudflare SMTPS";
+    if (
+      errorMsg.includes("535") ||
+      errorMsg.includes("BadCredentials") ||
+      errorMsg.includes("Username and Password not accepted")
+    ) {
+      errorMsg =
+        "Google SMTP rejected credentials (535 Bad Credentials). Ensure 2-Step Verification is ON and generate a fresh 16-character App Password at https://myaccount.google.com/apppasswords";
+    }
+    return { sent: false, method, error: errorMsg };
+  } finally {
+    try {
+      if (socket && typeof socket.close === "function") {
+        await socket.close();
+      }
+    } catch {}
+  }
+}
+
+/**
+ * Sends email via SMTP (native Cloudflare Workers SMTPS socket when on Cloudflare,
+ * or Nodemailer when running in a standard Node.js environment)
  */
 async function sendViaSmtp(
   to: string,
@@ -240,6 +457,31 @@ async function sendViaSmtp(
     };
   }
 
+  // For Gmail SMTP, the From address must match the authenticated Gmail user to pass SPF/DKIM alignment
+  const isGmailHost = host.includes("gmail");
+  const fromAddress = isGmailHost
+    ? `"${STORE_NAME}" <${user}>`
+    : config.emailFrom || `"${STORE_NAME}" <${user}>`;
+  const text = htmlToPlainText(html);
+
+  // 1. Prefer native Cloudflare Workers `cloudflare:sockets` SMTPS transport (zero Node TLS quirks)
+  const cfResult = await sendViaCloudflareSmtps({
+    host,
+    port,
+    user,
+    pass,
+    from: fromAddress,
+    to,
+    replyTo: config.adminEmail || user,
+    subject,
+    html,
+    text,
+  });
+  if (cfResult !== null) {
+    return cfResult;
+  }
+
+  // 2. Standard Node.js fallback via Nodemailer
   try {
     const { default: nodemailer } = await import("nodemailer");
     const transporter = nodemailer.createTransport({
@@ -252,18 +494,7 @@ async function sendViaSmtp(
       },
       connectionTimeout: 10000,
       greetingTimeout: 10000,
-      tls: {
-        rejectUnauthorized: false,
-      },
     });
-
-    // For Gmail SMTP, the From address must match the authenticated Gmail user to pass SPF/DKIM alignment
-    const isGmailHost = host.includes("gmail");
-    const fromAddress = isGmailHost
-      ? `"${STORE_NAME}" <${user}>`
-      : config.emailFrom || `"${STORE_NAME}" <${user}>`;
-
-    const text = htmlToPlainText(html);
 
     await transporter.sendMail({
       from: fromAddress,
