@@ -34,7 +34,10 @@ export const getAuditLogsServerFn = createServerFn({ method: "POST" })
             .limit(100);
 
           if (!error && Array.isArray(rows)) {
-            return { success: true, logs: rows.map(mapSupabaseAuditLog), source: "supabase" };
+            const visibleLogs = rows
+              .filter((r: any) => !String(r.id || "").startsWith("system-config-"))
+              .map(mapSupabaseAuditLog);
+            return { success: true, logs: visibleLogs, source: "supabase" };
           }
         }
       } catch (err) {

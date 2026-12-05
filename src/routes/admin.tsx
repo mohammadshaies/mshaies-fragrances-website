@@ -2641,8 +2641,11 @@ function AdminDashboard() {
     status: "Open",
   });
 
-  const handleSaveJob = (e: React.FormEvent) => {
+  const [isSavingJob, setIsSavingJob] = useState(false);
+
+  const handleSaveJob = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingJob) return;
     if (!jobForm.title.trim() || !jobForm.description.trim()) {
       toast.error("Please provide both Job Title and Description.");
       return;
@@ -2658,8 +2661,9 @@ function AdminDashboard() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    if (editingJob) {
-      updateJob(editingJob.id, {
+    setIsSavingJob(true);
+    try {
+      const payload = {
         title: jobForm.title.trim(),
         department: jobForm.department.trim(),
         location: jobForm.location.trim(),
@@ -2670,38 +2674,40 @@ function AdminDashboard() {
         requirements,
         benefits,
         status: jobForm.status,
-      });
-      toast.success("Job vacancy updated successfully!");
-    } else {
-      addJob({
-        title: jobForm.title.trim(),
-        department: jobForm.department.trim(),
-        location: jobForm.location.trim(),
-        type: jobForm.type,
-        experience: jobForm.experience.trim(),
-        salaryRange: jobForm.salaryRange.trim() || undefined,
-        description: jobForm.description.trim(),
-        requirements,
-        benefits,
-        status: jobForm.status,
-      });
-      toast.success("New artisanal vacancy published to Careers page!");
-    }
+      };
 
-    setShowAddJobModal(false);
-    setEditingJob(null);
-    setJobForm({
-      title: "",
-      department: "Perfumery Studio",
-      location: "Pakistan Studio / Nationwide",
-      type: "Full-Time",
-      experience: "1-3 Years",
-      salaryRange: "PKR 85,000 - 140,000 / Month",
-      description: "",
-      requirementsText: "",
-      benefitsText: "",
-      status: "Open",
-    });
+      const res = editingJob
+        ? await updateJob(editingJob.id, payload)
+        : await addJob(payload);
+
+      if (!res.success) {
+        toast.error(res.error || "Could not save job vacancy. Please re-sign in and try again.");
+        return;
+      }
+
+      toast.success(
+        editingJob
+          ? "Job vacancy updated and synced live!"
+          : "New artisanal vacancy saved & published live to Careers page!"
+      );
+
+      setShowAddJobModal(false);
+      setEditingJob(null);
+      setJobForm({
+        title: "",
+        department: "Perfumery Studio",
+        location: "Pakistan Studio / Nationwide",
+        type: "Full-Time",
+        experience: "1-3 Years",
+        salaryRange: "PKR 85,000 - 140,000 / Month",
+        description: "",
+        requirementsText: "",
+        benefitsText: "",
+        status: "Open",
+      });
+    } finally {
+      setIsSavingJob(false);
+    }
   };
 
   const openEditJobModal = (job: JobPosting) => {
@@ -9934,7 +9940,14 @@ function AdminDashboard() {
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0 w-full lg:w-auto justify-end pt-3 lg:pt-0 border-t lg:border-t-0 border-border/60">
                         {/* Status Toggle */}
                         <button
-                          onClick={() => toggleJobStatus(job.id)}
+                          onClick={async () => {
+                            const res = await toggleJobStatus(job.id);
+                            if (!res.success) {
+                              toast.error(res.error || "Could not update job status.");
+                            } else {
+                              toast.success(`Vacancy marked as ${job.status === "Open" ? "Closed" : "Open"}.`);
+                            }
+                          }}
                           className={`px-3.5 py-2 rounded-xl text-xs uppercase tracking-wider font-semibold border transition-all cursor-pointer ${
                             job.status === "Open"
                               ? "bg-emerald-500/10 text-emerald-600 border-emerald-500/30 hover:bg-emerald-500/20"
@@ -9974,9 +9987,13 @@ function AdminDashboard() {
                               cancelText: "Keep Role",
                               isDestructive: true,
                               icon: "trash",
-                              onConfirm: () => {
-                                deleteJob(job.id);
-                                toast.success("Vacancy removed.");
+                              onConfirm: async () => {
+                                const res = await deleteJob(job.id);
+                                if (!res.success) {
+                                  toast.error(res.error || "Could not delete job vacancy.");
+                                } else {
+                                  toast.success("Vacancy removed.");
+                                }
                               },
                             });
                           }}
@@ -10166,10 +10183,15 @@ function AdminDashboard() {
                   </button>
                   <button
                     type="submit"
-                    className="btn-gold btn-gold-hover px-6 py-2.5 rounded-full text-xs uppercase tracking-widest font-bold shadow-md cursor-pointer flex items-center gap-1.5"
+                    disabled={isSavingJob}
+                    className="btn-gold btn-gold-hover px-6 py-2.5 rounded-full text-xs uppercase tracking-widest font-bold shadow-md cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
                   >
                     <Check className="size-4" />
-                    {editingJob ? "Update Vacancy" : "Publish Vacancy"}
+                    {isSavingJob
+                      ? "Saving..."
+                      : editingJob
+                        ? "Update Vacancy"
+                        : "Publish Vacancy"}
                   </button>
                 </div>
               </form>

@@ -1,10 +1,19 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
-import { Briefcase, Send, Sparkles, CheckCircle2, MapPin, Clock, ArrowRight, DollarSign, Award } from "lucide-react";
+import { useState, useEffect } from "react";
+import { Briefcase, Send, Sparkles, CheckCircle2, MapPin, Clock, Award } from "lucide-react";
 import { toast } from "sonner";
-import { useProductsStore } from "@/lib/products-store";
+import { useProductsStore, type JobPosting } from "@/lib/products-store";
+import { getJobsServerFn, submitJobApplicationServerFn } from "@/lib/api/jobs.server";
 
 export const Route = createFileRoute("/careers")({
+  loader: async () => {
+    try {
+      const res = await getJobsServerFn();
+      return { jobs: (res.success && Array.isArray(res.jobs) ? res.jobs : []) as JobPosting[] };
+    } catch {
+      return { jobs: [] as JobPosting[] };
+    }
+  },
   head: () => ({
     meta: [
       { title: "Careers at the Maison — M.shaies Fragrances Pakistan" },
@@ -25,42 +34,86 @@ export const Route = createFileRoute("/careers")({
 });
 
 function CareersPage() {
-  const { jobs } = useProductsStore();
+  const loaderData = Route.useLoaderData();
+  const { jobs: storeJobs } = useProductsStore();
+  const [liveJobs, setLiveJobs] = useState<JobPosting[]>(() =>
+    Array.isArray(loaderData?.jobs) && loaderData.jobs.length > 0 ? loaderData.jobs : storeJobs
+  );
+
+  // Sync with fresh server jobs on client mount so newly published roles appear immediately even if Edge HTML was cached
+  useEffect(() => {
+    let active = true;
+    getJobsServerFn()
+      .then((res) => {
+        if (active && res?.success && Array.isArray(res.jobs)) {
+          setLiveJobs(res.jobs as JobPosting[]);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const jobs = liveJobs;
   const activeJobs = jobs.filter((j) => j.status === "Open");
 
   const [form, setForm] = useState({
     name: "",
     email: "",
     phone: "",
-    position: activeJobs[0]?.title || "Artisanal Perfume Blender & Quality Specialist",
+    position: activeJobs[0]?.title || "General Open Application",
     experience: "1-3 Years",
     cvLink: "",
     coverNote: "",
   });
 
+  useEffect(() => {
+    if (activeJobs.length > 0 && (form.position === "General Open Application" || !activeJobs.some((j) => j.title === form.position))) {
+      setForm((f) => ({ ...f, position: activeJobs[0].title }));
+    }
+  }, [activeJobs.length]);
+
   const [loading, setLoading] = useState(false);
 
-  const handleApply = (e: React.FormEvent) => {
+  const handleApply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.name || !form.phone || !form.email) {
+    if (!form.name.trim() || !form.phone.trim() || !form.email.trim()) {
       toast.error("Please fill in your name, email, and WhatsApp phone number.");
       return;
     }
 
     setLoading(true);
-    setTimeout(() => {
+    try {
+      const res = await submitJobApplicationServerFn({
+        data: {
+          name: form.name.trim(),
+          email: form.email.trim(),
+          phone: form.phone.trim(),
+          position: form.position || "General Open Application",
+          cvLink: form.cvLink.trim() || undefined,
+          coverNote: form.coverNote.trim() || undefined,
+        },
+      });
+      if (!res?.success) {
+        toast.error(res?.error || "Could not submit your application. Please try again.");
+        return;
+      }
       toast.success("Application received! The Maison HR team will review your profile and contact you via WhatsApp/Email.");
       setForm({
         name: "",
         email: "",
         phone: "",
-        position: activeJobs[0]?.title || "Artisanal Perfume Blender & Quality Specialist",
+        position: activeJobs[0]?.title || "General Open Application",
         experience: "1-3 Years",
         cvLink: "",
         coverNote: "",
       });
+    } catch (err: any) {
+      toast.error(err?.message || "Network error while submitting application.");
+    } finally {
       setLoading(false);
-    }, 1400);
+    }
   };
 
   return (

@@ -36,6 +36,12 @@ import {
   restoreDatabaseBackupServerFn,
 } from "./api/backup.server";
 import { purgeServerCacheFn } from "./api/cache.server";
+import {
+  getJobsServerFn,
+  saveJobServerFn,
+  deleteJobServerFn,
+  toggleJobStatusServerFn,
+} from "./api/jobs.server";
 
 export type Product = {
   id: string;
@@ -595,10 +601,10 @@ type ProductsStoreContextType = {
   bulkImportProducts: (importedList: Partial<Product>[]) => Promise<{ count: number; error?: string }>;
   // Career / Job Posting Methods
   jobs: JobPosting[];
-  addJob: (job: Omit<JobPosting, "id" | "createdAt">) => void;
-  updateJob: (id: string, updates: Partial<JobPosting>) => void;
-  deleteJob: (id: string) => void;
-  toggleJobStatus: (id: string) => void;
+  addJob: (job: Omit<JobPosting, "id" | "createdAt">) => Promise<{ success: boolean; error?: string }>;
+  updateJob: (id: string, updates: Partial<JobPosting>) => Promise<{ success: boolean; error?: string }>;
+  deleteJob: (id: string) => Promise<{ success: boolean; error?: string }>;
+  toggleJobStatus: (id: string) => Promise<{ success: boolean; error?: string }>;
   refreshDataFromServer: (force?: boolean) => Promise<void>;
   purgeCache: () => Promise<void>;
 };
@@ -773,10 +779,11 @@ export function ProductsStoreProvider({
     lastSyncRef.current = now;
 
     try {
-      const [prodRes, settingsRes, reviewsRes] = await Promise.all([
+      const [prodRes, settingsRes, reviewsRes, jobsRes] = await Promise.all([
         getProductsServerFn(),
         getPublicSettingsServerFn(),
         getReviewsServerFn({ data: {} }),
+        getJobsServerFn(),
       ]);
 
       if (prodRes.success && Array.isArray(prodRes.products)) {
@@ -821,6 +828,14 @@ export function ProductsStoreProvider({
           localStorage.setItem(STORAGE_KEYS.REVIEWS, JSON.stringify(reviewsRes.reviews));
         } catch (e) {
           console.warn("Failed to persist reviews to localStorage:", e);
+        }
+      }
+      if (jobsRes.success && Array.isArray(jobsRes.jobs)) {
+        setJobs(jobsRes.jobs as any);
+        try {
+          localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(jobsRes.jobs));
+        } catch (e) {
+          console.warn("Failed to persist jobs to localStorage:", e);
         }
       }
 
@@ -1541,42 +1556,126 @@ export function ProductsStoreProvider({
     };
   };
 
-  // --- CAREERS & JOB POSTING METHODS ---
-  const addJob = (jobData: Omit<JobPosting, "id" | "createdAt">) => {
+  // --- CAREERS & JOB POSTING METHODS (Supabase-backed) ---
+  const addJob = async (jobData: Omit<JobPosting, "id" | "createdAt">): Promise<{ success: boolean; error?: string }> => {
     const newJob: JobPosting = {
       ...jobData,
       id: `job-${Date.now()}`,
       createdAt: new Date().toISOString().split("T")[0],
       applicantCount: 0,
     };
+    const prevJobs = jobs;
     setJobs((prev) => [newJob, ...prev]);
-    addAuditLog("Job Vacancy Created", "System", `Published new job opening: "${newJob.title}" in ${newJob.department}`);
+
+    try {
+      const res = await saveJobServerFn({
+        data: { authToken: getAdminAuthToken(), job: newJob },
+      });
+      if (!res?.success) {
+        setJobs(prevJobs);
+        return { success: false, error: res?.error || "Failed to save job vacancy to database." };
+      }
+      if (Array.isArray(res.jobs)) {
+        setJobs(res.jobs as JobPosting[]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(res.jobs));
+        } catch {}
+      }
+      addAuditLog("Job Vacancy Created", "System", `Published new job opening: "${newJob.title}" in ${newJob.department}`);
+      return { success: true };
+    } catch (err: any) {
+      setJobs(prevJobs);
+      return { success: false, error: err?.message || "Network error while saving job vacancy." };
+    }
   };
 
-  const updateJob = (id: string, updates: Partial<JobPosting>) => {
-    setJobs((prev) =>
-      prev.map((j) => (j.id === id ? { ...j, ...updates } : j))
-    );
-    addAuditLog("Job Vacancy Updated", "System", `Updated vacancy details for job ID: ${id}`);
+  const updateJob = async (id: string, updates: Partial<JobPosting>): Promise<{ success: boolean; error?: string }> => {
+    const existing = jobs.find((j) => j.id === id);
+    if (!existing) {
+      return { success: false, error: "Job vacancy not found." };
+    }
+    const merged: JobPosting = { ...existing, ...updates, id };
+    const prevJobs = jobs;
+    setJobs((prev) => prev.map((j) => (j.id === id ? merged : j)));
+
+    try {
+      const res = await saveJobServerFn({
+        data: { authToken: getAdminAuthToken(), job: merged },
+      });
+      if (!res?.success) {
+        setJobs(prevJobs);
+        return { success: false, error: res?.error || "Failed to update job vacancy in database." };
+      }
+      if (Array.isArray(res.jobs)) {
+        setJobs(res.jobs as JobPosting[]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(res.jobs));
+        } catch {}
+      }
+      addAuditLog("Job Vacancy Updated", "System", `Updated vacancy details for "${merged.title}"`);
+      return { success: true };
+    } catch (err: any) {
+      setJobs(prevJobs);
+      return { success: false, error: err?.message || "Network error while updating job vacancy." };
+    }
   };
 
-  const deleteJob = (id: string) => {
+  const deleteJob = async (id: string): Promise<{ success: boolean; error?: string }> => {
     const target = jobs.find((j) => j.id === id);
+    const prevJobs = jobs;
     setJobs((prev) => prev.filter((j) => j.id !== id));
-    addAuditLog("Job Vacancy Deleted", "System", `Removed job vacancy: "${target?.title || id}"`);
+
+    try {
+      const res = await deleteJobServerFn({
+        data: { authToken: getAdminAuthToken(), jobId: id },
+      });
+      if (!res?.success) {
+        setJobs(prevJobs);
+        return { success: false, error: res?.error || "Failed to delete job vacancy from database." };
+      }
+      if (Array.isArray(res.jobs)) {
+        setJobs(res.jobs as JobPosting[]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(res.jobs));
+        } catch {}
+      }
+      addAuditLog("Job Vacancy Deleted", "System", `Removed job vacancy: "${target?.title || id}"`);
+      return { success: true };
+    } catch (err: any) {
+      setJobs(prevJobs);
+      return { success: false, error: err?.message || "Network error while deleting job vacancy." };
+    }
   };
 
-  const toggleJobStatus = (id: string) => {
+  const toggleJobStatus = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const prevJobs = jobs;
     setJobs((prev) =>
-      prev.map((j) => {
-        if (j.id === id) {
-          const newStatus = j.status === "Open" ? "Closed" : "Open";
-          addAuditLog("Job Status Toggled", "System", `Vacancy "${j.title}" status changed to ${newStatus}`);
-          return { ...j, status: newStatus };
-        }
-        return j;
-      })
+      prev.map((j) => (j.id === id ? { ...j, status: j.status === "Open" ? "Closed" : "Open" } : j))
     );
+
+    try {
+      const res = await toggleJobStatusServerFn({
+        data: { authToken: getAdminAuthToken(), jobId: id },
+      });
+      if (!res?.success) {
+        setJobs(prevJobs);
+        return { success: false, error: res?.error || "Failed to update job status in database." };
+      }
+      if (Array.isArray(res.jobs)) {
+        setJobs(res.jobs as JobPosting[]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(res.jobs));
+        } catch {}
+      }
+      const updated = res.job as JobPosting | undefined;
+      if (updated) {
+        addAuditLog("Job Status Toggled", "System", `Vacancy "${updated.title}" status changed to ${updated.status}`);
+      }
+      return { success: true };
+    } catch (err: any) {
+      setJobs(prevJobs);
+      return { success: false, error: err?.message || "Network error while updating job status." };
+    }
   };
 
   const resetToDefaults = () => {
