@@ -99,6 +99,12 @@ import { adminLoginServerFn, verifyAdminStatusServerFn } from "@/lib/api/auth.se
 import { getCacheStatsServerFn, purgeServerCacheFn } from "@/lib/api/cache.server";
 import { getEmailConfigServerFn, saveEmailConfigServerFn, testEmailServerFn } from "@/lib/api/email.server";
 import { resendOrderNotificationServerFn } from "@/lib/api/orders.server";
+import {
+  getJobApplicationsServerFn,
+  updateJobApplicationStatusServerFn,
+  deleteJobApplicationServerFn,
+  type StoredJobApplication,
+} from "@/lib/api/jobs.server";
 import type { JobPosting } from "@/lib/products-store";
 import { PromotionalBanner } from "@/components/PromotionalBanner";
 import {
@@ -2612,8 +2618,70 @@ function AdminDashboard() {
   });
   const [crmNoteDraft, setCrmNoteDraft] = useState("");
 
-  // Job Vacancies State & Handlers
+  // Job Vacancies & Candidate Applications State & Handlers
+  const [jobsSubTab, setJobsSubTab] = useState<"vacancies" | "applications">("vacancies");
+  const [jobApplications, setJobApplications] = useState<StoredJobApplication[]>([]);
+  const [loadingJobApplications, setLoadingJobApplications] = useState(false);
   const [showAddJobModal, setShowAddJobModal] = useState(false);
+
+  const loadJobApplications = async () => {
+    const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
+    if (!token) return;
+    setLoadingJobApplications(true);
+    try {
+      const res = await getJobApplicationsServerFn({ data: { authToken: token } });
+      if (res?.success && Array.isArray(res.applications)) {
+        setJobApplications(res.applications);
+      }
+    } catch (err) {
+      console.warn("[Admin] Failed to load job applications:", err);
+    } finally {
+      setLoadingJobApplications(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAuthenticated && activeTab === "jobs") {
+      loadJobApplications();
+    }
+  }, [isAuthenticated, activeTab]);
+
+  const handleUpdateApplicationStatus = async (
+    applicationId: string,
+    status: StoredJobApplication["status"]
+  ) => {
+    const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
+    if (!token) return;
+    const prev = jobApplications;
+    setJobApplications((list) => list.map((a) => (a.id === applicationId ? { ...a, status } : a)));
+    const res = await updateJobApplicationStatusServerFn({
+      data: { authToken: token, applicationId, status },
+    });
+    if (!res?.success) {
+      setJobApplications(prev);
+      toast.error(res?.error || "Could not update application status.");
+    } else {
+      if (Array.isArray(res.applications)) setJobApplications(res.applications);
+      toast.success(`Candidate marked as ${status}.`);
+    }
+  };
+
+  const handleDeleteApplication = async (applicationId: string) => {
+    const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
+    if (!token) return;
+    const prev = jobApplications;
+    setJobApplications((list) => list.filter((a) => a.id !== applicationId));
+    const res = await deleteJobApplicationServerFn({
+      data: { authToken: token, applicationId },
+    });
+    if (!res?.success) {
+      setJobApplications(prev);
+      toast.error(res?.error || "Could not delete application.");
+    } else {
+      if (Array.isArray(res.applications)) setJobApplications(res.applications);
+      toast.success("Application deleted.");
+    }
+  };
   const [editingJob, setEditingJob] = useState<JobPosting | null>(null);
   const [jobSearchQuery, setJobSearchQuery] = useState("");
   const [jobDepartmentFilter, setJobDepartmentFilter] = useState("All");
@@ -9808,19 +9876,215 @@ function AdminDashboard() {
                 </div>
               </div>
 
-              <div className="p-4 rounded-2xl bg-card border border-border/80 shadow-xs flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setJobsSubTab("applications")}
+                className="p-4 rounded-2xl bg-card border border-border/80 hover:border-gold/50 shadow-xs flex items-center justify-between text-left transition-all cursor-pointer"
+              >
                 <div>
-                  <p className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Total Inquiries</p>
+                  <p className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Received Applications</p>
                   <p className="font-serif text-2xl text-ink font-bold mt-0.5">
-                    {jobs.reduce((acc, j) => acc + (j.applicantCount || 0), 0)}
+                    {Math.max(jobApplications.length, jobs.reduce((acc, j) => acc + (j.applicantCount || 0), 0))}
                   </p>
                 </div>
                 <div className="size-10 rounded-full bg-amber-500/10 border border-amber-500/30 grid place-items-center">
                   <Users className="size-4 text-amber-600" />
                 </div>
-              </div>
+              </button>
             </div>
 
+            {/* Sub-tab Switcher: Vacancies vs Received Applications */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex p-1 rounded-2xl bg-card border border-border/80 shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => setJobsSubTab("vacancies")}
+                  className={`px-4 py-2 rounded-xl text-xs uppercase tracking-wider font-bold transition-all cursor-pointer flex items-center gap-2 ${
+                    jobsSubTab === "vacancies"
+                      ? "bg-ink text-gold shadow-xs"
+                      : "text-muted-foreground hover:text-ink"
+                  }`}
+                >
+                  <Briefcase className="size-3.5" />
+                  Job Vacancies ({jobs.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJobsSubTab("applications");
+                    loadJobApplications();
+                  }}
+                  className={`px-4 py-2 rounded-xl text-xs uppercase tracking-wider font-bold transition-all cursor-pointer flex items-center gap-2 ${
+                    jobsSubTab === "applications"
+                      ? "bg-ink text-gold shadow-xs"
+                      : "text-muted-foreground hover:text-ink"
+                  }`}
+                >
+                  <Users className="size-3.5" />
+                  Received Applications ({jobApplications.length})
+                  {jobApplications.filter((a) => a.status === "New").length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold">
+                      {jobApplications.filter((a) => a.status === "New").length} New
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {jobsSubTab === "applications" && (
+                <button
+                  type="button"
+                  onClick={loadJobApplications}
+                  disabled={loadingJobApplications}
+                  className="px-3.5 py-2 rounded-xl border border-border text-xs uppercase tracking-wider font-semibold text-muted-foreground hover:text-ink hover:border-gold/40 transition-colors cursor-pointer"
+                >
+                  {loadingJobApplications ? "Refreshing..." : "Refresh Inbox"}
+                </button>
+              )}
+            </div>
+
+            {jobsSubTab === "applications" ? (
+              <div className="space-y-4">
+                {loadingJobApplications && jobApplications.length === 0 ? (
+                  <div className="p-10 text-center rounded-3xl border border-border/80 bg-card text-xs text-muted-foreground">
+                    Loading candidate applications from database...
+                  </div>
+                ) : jobApplications.length === 0 ? (
+                  <div className="p-12 text-center rounded-3xl border border-border/80 bg-card space-y-3">
+                    <Users className="size-10 text-muted-foreground mx-auto opacity-50" />
+                    <h3 className="font-serif text-lg text-ink font-semibold">No Applications Received Yet</h3>
+                    <p className="text-xs text-muted-foreground max-w-md mx-auto">
+                      When candidates apply on <span className="font-semibold text-ink">/careers</span>, their full details (Name, WhatsApp, Email, CV Link &amp; Cover Note) will appear right here AND be emailed immediately to <span className="font-semibold text-ink">m.shaiesfragrances@gmail.com</span>.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-4">
+                    {jobApplications.map((app) => {
+                      const digits = app.phone.replace(/[^0-9]/g, "");
+                      const waPhone = digits.startsWith("0") ? `92${digits.slice(1)}` : digits;
+                      const waLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(
+                        `Assalam-o-Alaikum ${app.name}, thank you for applying for the ${app.position} role at M.shaies Fragrances.`
+                      )}`;
+                      const safeCvHref = app.cvLink && /^https?:\/\//i.test(app.cvLink) ? app.cvLink : null;
+                      return (
+                        <div
+                          key={app.id}
+                          className={`p-6 rounded-3xl border bg-card shadow-xs space-y-4 ${
+                            app.status === "New" ? "border-gold/60" : "border-border/80"
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="font-serif text-lg text-ink font-bold">{app.name}</h3>
+                                <span className="text-[10px] uppercase tracking-wider font-bold text-gold-deep px-2.5 py-0.5 rounded-full bg-pearl border border-gold/30">
+                                  {app.position}
+                                </span>
+                                <span
+                                  className={`text-[10px] uppercase tracking-wider font-bold px-2.5 py-0.5 rounded-full border ${
+                                    app.status === "New"
+                                      ? "bg-emerald-500/15 text-emerald-600 border-emerald-500/30"
+                                      : app.status === "Shortlisted" || app.status === "Hired"
+                                        ? "bg-amber-500/15 text-amber-700 border-amber-500/30"
+                                        : app.status === "Rejected"
+                                          ? "bg-destructive/10 text-destructive border-destructive/30"
+                                          : "bg-muted text-muted-foreground border-border"
+                                  }`}
+                                >
+                                  {app.status}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-muted-foreground">
+                                Submitted: {new Date(app.submittedAt).toLocaleString("en-PK", { dateStyle: "medium", timeStyle: "short" })}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <select
+                                value={app.status}
+                                onChange={(e) =>
+                                  handleUpdateApplicationStatus(
+                                    app.id,
+                                    e.target.value as StoredJobApplication["status"]
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-semibold text-ink focus:border-gold focus:outline-none cursor-pointer"
+                              >
+                                <option value="New">New</option>
+                                <option value="Reviewed">Reviewed</option>
+                                <option value="Shortlisted">Shortlisted</option>
+                                <option value="Hired">Hired</option>
+                                <option value="Rejected">Rejected</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  requestConfirm({
+                                    title: "Delete Application",
+                                    message: `Remove application from ${app.name} for "${app.position}"?`,
+                                    confirmText: "Delete",
+                                    cancelText: "Keep",
+                                    isDestructive: true,
+                                    icon: "trash",
+                                    onConfirm: () => handleDeleteApplication(app.id),
+                                  })
+                                }
+                                className="p-2 rounded-xl border border-border text-muted-foreground hover:text-destructive hover:border-destructive/40 transition-colors cursor-pointer"
+                                title="Delete application"
+                              >
+                                <Trash2 className="size-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 text-xs">
+                            <a
+                              href={waLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors"
+                            >
+                              WhatsApp: {app.phone}
+                            </a>
+                            <a
+                              href={`mailto:${app.email}`}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-background text-ink hover:border-gold/50 transition-colors"
+                            >
+                              <Mail className="size-3.5 text-gold-deep" />
+                              {app.email}
+                            </a>
+                            {safeCvHref ? (
+                              <a
+                                href={safeCvHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gold/40 bg-pearl text-gold-deep font-semibold hover:bg-gold hover:text-ink transition-colors"
+                              >
+                                <ExternalLink className="size-3.5" />
+                                View CV / Portfolio
+                              </a>
+                            ) : app.cvLink ? (
+                              <span className="px-3 py-1.5 rounded-xl border border-border bg-muted/40 text-muted-foreground">
+                                CV: {app.cvLink}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {app.coverNote && (
+                            <div className="p-3.5 rounded-2xl bg-pearl/50 border border-border/70 text-xs text-ink whitespace-pre-line leading-relaxed">
+                              <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold mb-1">
+                                Cover Note
+                              </span>
+                              {app.coverNote}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+            <>
             {/* Filters Bar */}
             <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-3 rounded-2xl bg-card border border-border/80 shadow-xs">
               <div className="relative w-full sm:w-72">
@@ -10008,6 +10272,8 @@ function AdminDashboard() {
                 </div>
               );
             })()}
+            </>
+            )}
           </div>
         )}
 

@@ -169,16 +169,30 @@ function CareersPage() {
                       )}
                     </div>
                     <h3 className="font-serif text-xl text-ink font-semibold mt-1">{pos.title}</h3>
-                    <p className="text-xs text-muted-foreground leading-relaxed">{pos.description}</p>
+                    <p className="text-xs text-muted-foreground leading-relaxed whitespace-pre-line">{pos.description}</p>
                     
                     {pos.requirements && pos.requirements.length > 0 && (
                       <div className="pt-2">
-                        <p className="text-[10px] uppercase tracking-wider font-bold text-ink mb-1">Key Qualities:</p>
-                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-muted-foreground">
-                          {pos.requirements.slice(0, 3).map((req, idx) => (
+                        <p className="text-[10px] uppercase tracking-wider font-bold text-ink mb-1">Key Qualities & Requirements:</p>
+                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted-foreground">
+                          {pos.requirements.map((req, idx) => (
                             <li key={idx} className="flex items-start gap-1.5">
                               <CheckCircle2 className="size-3 text-gold-deep shrink-0 mt-0.5" />
                               <span>{req}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {pos.benefits && pos.benefits.length > 0 && (
+                      <div className="pt-2">
+                        <p className="text-[10px] uppercase tracking-wider font-bold text-ink mb-1">Perks & Benefits:</p>
+                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted-foreground">
+                          {pos.benefits.map((ben, idx) => (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              <Sparkles className="size-3 text-emerald-600 shrink-0 mt-0.5" />
+                              <span>{ben}</span>
                             </li>
                           ))}
                         </ul>

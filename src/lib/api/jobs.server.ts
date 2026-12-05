@@ -21,7 +21,20 @@ export type StoredJobPosting = {
   applicantCount?: number;
 };
 
+export type StoredJobApplication = {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  position: string;
+  cvLink?: string;
+  coverNote?: string;
+  status: "New" | "Reviewed" | "Shortlisted" | "Hired" | "Rejected";
+  submittedAt: string;
+};
+
 const JOBS_CONFIG_ID = "system-config-jobs";
+const APPLICATIONS_CONFIG_ID = "system-config-job-applications";
 const JOBS_CACHE_KEY = "public:jobs";
 
 const jobInputSchema = z.object({
@@ -87,6 +100,58 @@ async function persistJobsToSupabase(jobs: StoredJobPosting[], user = "Admin Con
   }
 
   serverCache.invalidateTags("jobs");
+  return { ok: true };
+}
+
+async function readApplicationsFromSupabase(): Promise<StoredJobApplication[]> {
+  if (!isSupabaseConfigured()) return [];
+  const client = getSupabaseAdmin() || getSupabaseClient();
+  if (!client) return [];
+
+  try {
+    const { data, error } = await client
+      .from("audit_logs")
+      .select("details")
+      .eq("id", APPLICATIONS_CONFIG_ID)
+      .maybeSingle();
+
+    if (error || !data?.details) return [];
+    const parsed = JSON.parse(data.details);
+    if (Array.isArray(parsed)) return parsed as StoredJobApplication[];
+    if (Array.isArray(parsed?.applications)) return parsed.applications as StoredJobApplication[];
+    return [];
+  } catch (err) {
+    console.warn("[jobs.server] Failed to read job applications from Supabase:", err);
+    return [];
+  }
+}
+
+async function persistApplicationsToSupabase(
+  applications: StoredJobApplication[],
+  user = "Careers Portal"
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, error: "Supabase is not configured on the server." };
+  }
+  const client = getSupabaseAdmin();
+  if (!client) {
+    return { ok: false, error: "Supabase admin client unavailable." };
+  }
+
+  const { error } = await client.from("audit_logs").upsert({
+    id: APPLICATIONS_CONFIG_ID,
+    timestamp: new Date().toISOString(),
+    action: "JOB_APPLICATIONS_SYNC",
+    category: "System",
+    details: JSON.stringify({ applications }),
+    user,
+  });
+
+  if (error) {
+    console.error("[jobs.server] Failed to persist job applications to Supabase:", error.message);
+    return { ok: false, error: error.message };
+  }
+
   return { ok: true };
 }
 
@@ -286,7 +351,26 @@ export const submitJobApplicationServerFn = createServerFn({ method: "POST" })
     const cleanCvLink = data.cvLink ? sanitizeText(data.cvLink, 500) : "";
     const cleanCoverNote = data.coverNote ? sanitizeText(data.coverNote, 3000) : "";
 
-    // 1. Increment applicantCount on matching job vacancy in Supabase
+    const newApplication: StoredJobApplication = {
+      id: `app-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      email: emailCheck.normalized,
+      phone: cleanPhone,
+      position: cleanPosition,
+      cvLink: cleanCvLink || undefined,
+      coverNote: cleanCoverNote || undefined,
+      status: "New",
+      submittedAt: new Date().toISOString(),
+    };
+
+    // 1. Save full structured application permanently in Supabase
+    const existingApps = await readApplicationsFromSupabase();
+    const savedApp = await persistApplicationsToSupabase([newApplication, ...existingApps], "Careers Portal");
+    if (!savedApp.ok) {
+      return { success: false, error: "Could not save your application right now. Please try again." };
+    }
+
+    // 2. Increment applicantCount on matching job vacancy in Supabase
     try {
       const existingJobs = await readJobsFromSupabase();
       let matched = false;
@@ -304,7 +388,7 @@ export const submitJobApplicationServerFn = createServerFn({ method: "POST" })
       console.warn("[submitJobApplicationServerFn] Could not increment applicant count:", err);
     }
 
-    // 2. Log application in Supabase audit_logs
+    // 3. Log application in Supabase audit_logs
     try {
       const client = getSupabaseAdmin();
       if (client) {
@@ -321,22 +405,31 @@ export const submitJobApplicationServerFn = createServerFn({ method: "POST" })
       console.warn("[submitJobApplicationServerFn] Audit log insert error:", err);
     }
 
-    // 3. Notify Admin via email (non-blocking if email fails)
+    // 4. Notify Admin via email (non-blocking if email fails)
     try {
       const emailCfg = await getActiveEmailConfig();
       const adminTo = emailCfg.adminEmail || "m.shaiesfragrances@gmail.com";
+      const digitsPhone = cleanPhone.replace(/[^0-9]/g, "");
+      const waPhone = digitsPhone.startsWith("0") ? `92${digitsPhone.slice(1)}` : digitsPhone;
+      const waUrl = `https://wa.me/${waPhone}?text=${encodeURIComponent(
+        `Assalam-o-Alaikum ${cleanName}, thank you for applying for the ${cleanPosition} role at M.shaies Fragrances.`
+      )}`;
+      const safeCvHref = /^https?:\/\//i.test(cleanCvLink) ? cleanCvLink : "";
       const html = `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #faf7f2; border: 1px solid #d4af37; border-radius: 12px;">
-          <h2 style="margin: 0 0 8px; color: #12100e; font-family: Georgia, serif;">New Career Application — M.shaies</h2>
-          <p style="margin: 0 0 16px; color: #57534e; font-size: 14px;">A candidate has submitted an application via <strong>mshaiesfragrances.com/careers</strong>.</p>
-          <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #ffffff; border-radius: 8px; overflow: hidden;">
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">Position</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${cleanPosition}</td></tr>
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; background: #faf7f2; border: 1.5px solid #d4af37; border-radius: 14px;">
+          <h2 style="margin: 0 0 6px; color: #12100e; font-family: Georgia, serif;">✨ New Career Application — M.shaies</h2>
+          <p style="margin: 0 0 18px; color: #57534e; font-size: 14px;">A candidate has applied on <strong>mshaiesfragrances.com/careers</strong>. Full details are also saved inside your Admin Panel → Jobs & Careers.</p>
+          <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #ffffff; border-radius: 10px; overflow: hidden; border: 1px solid #e8e2d5;">
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold; width: 34%;">Position</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;"><strong>${cleanPosition}</strong></td></tr>
             <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">Candidate Name</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${cleanName}</td></tr>
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">WhatsApp / Phone</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${cleanPhone}</td></tr>
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">Email</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${emailCheck.normalized}</td></tr>
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">CV / Portfolio Link</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${cleanCvLink || "Not provided"}</td></tr>
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">WhatsApp / Phone</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${cleanPhone} &nbsp;<a href="${waUrl}" style="display:inline-block;padding:3px 10px;background:#25d366;color:#fff;text-decoration:none;border-radius:6px;font-size:11px;font-weight:bold;">Chat on WhatsApp</a></td></tr>
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">Email</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;"><a href="mailto:${emailCheck.normalized}">${emailCheck.normalized}</a></td></tr>
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5; font-weight: bold;">CV / Portfolio Link</td><td style="padding: 10px 14px; border-bottom: 1px solid #e8e2d5;">${safeCvHref ? `<a href="${safeCvHref}" target="_blank" style="color:#b45309;font-weight:bold;">Open CV / Resume ↗</a>` : cleanCvLink || "Not provided"}</td></tr>
             <tr><td style="padding: 10px 14px; font-weight: bold; vertical-align: top;">Cover Note</td><td style="padding: 10px 14px; white-space: pre-wrap;">${cleanCoverNote || "Not provided"}</td></tr>
           </table>
+          <div style="margin-top: 18px; text-align: center;">
+            <a href="https://www.mshaiesfragrances.com/admin?tab=jobs" style="display:inline-block;padding:10px 22px;background:#12100e;color:#d4af37;text-decoration:none;border-radius:24px;font-size:12px;font-weight:bold;letter-spacing:1px;text-transform:uppercase;">Open Admin Applicants Inbox →</a>
+          </div>
         </div>
       `;
       await sendEmailMessage({
@@ -348,5 +441,71 @@ export const submitJobApplicationServerFn = createServerFn({ method: "POST" })
       console.warn("[submitJobApplicationServerFn] Admin notification email error:", emailErr);
     }
 
-    return { success: true };
+    return { success: true, applicationId: newApplication.id };
+  });
+
+export const getJobApplicationsServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ authToken: z.string().optional() }))
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    const applications = await readApplicationsFromSupabase();
+    return { success: true, applications };
+  });
+
+export const updateJobApplicationStatusServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      authToken: z.string().optional(),
+      applicationId: z.string().min(1).max(120),
+      status: z.enum(["New", "Reviewed", "Shortlisted", "Hired", "Rejected"]),
+    })
+  )
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    const user = auth.user?.email || "Staff Admin";
+    const existing = await readApplicationsFromSupabase();
+    let found = false;
+    const next = existing.map((a) => {
+      if (a.id === data.applicationId) {
+        found = true;
+        return { ...a, status: data.status };
+      }
+      return a;
+    });
+    if (!found) {
+      return { success: false, error: "Application not found." };
+    }
+    const saved = await persistApplicationsToSupabase(next, user);
+    if (!saved.ok) {
+      return { success: false, error: saved.error || "Failed to update application status." };
+    }
+    return { success: true, applications: next };
+  });
+
+export const deleteJobApplicationServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      authToken: z.string().optional(),
+      applicationId: z.string().min(1).max(120),
+    })
+  )
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    const user = auth.user?.email || "Staff Admin";
+    const existing = await readApplicationsFromSupabase();
+    const next = existing.filter((a) => a.id !== data.applicationId);
+    const saved = await persistApplicationsToSupabase(next, user);
+    if (!saved.ok) {
+      return { success: false, error: saved.error || "Failed to delete application." };
+    }
+    return { success: true, applications: next };
   });
