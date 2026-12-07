@@ -364,6 +364,7 @@ export const updateSettingsServerFn = createServerFn({ method: "POST" })
           const { error: upsertErr } = await client.from("store_settings").upsert(supabasePayload);
           if (upsertErr) {
             console.warn("[updateSettingsServerFn] Supabase store_settings upsert error:", upsertErr);
+            return { success: false, error: `Failed to save store settings to database: ${upsertErr.message}` };
           }
 
           if (hasBannerUpdates) {
@@ -400,6 +401,7 @@ export const updateSettingsServerFn = createServerFn({ method: "POST" })
             });
             if (bannerUpsertErr) {
               console.warn("[updateSettingsServerFn] Banner config upsert failed:", bannerUpsertErr);
+              return { success: false, error: `Failed to save banner/payment config to database: ${bannerUpsertErr.message}` };
             }
           }
 
@@ -412,8 +414,9 @@ export const updateSettingsServerFn = createServerFn({ method: "POST" })
             user: auth.user?.email || "Admin",
           });
         }
-      } catch (err) {
+      } catch (err: any) {
         console.warn("[updateSettingsServerFn] Supabase settings update error:", err);
+        return { success: false, error: err?.message || "Failed to persist settings to Supabase." };
       }
     }
 
@@ -456,4 +459,134 @@ export const updateSettingsServerFn = createServerFn({ method: "POST" })
     serverCache.invalidateTags("settings");
     serverCache.invalidateKey("settings:public");
     return { success: true };
+  });
+
+const CATEGORIES_CONFIG_ID = "system-config-categories";
+const CRM_NOTES_CONFIG_ID = "system-config-crm-notes";
+
+export const getCategoriesServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const categories = await serverCache.getOrSet(
+      "public:categories",
+      async () => {
+        if (!isSupabaseConfigured()) return null as string[] | null;
+        const client = getSupabaseAdmin() || getSupabaseClient();
+        if (!client) return null as string[] | null;
+        const { data } = await client
+          .from("audit_logs")
+          .select("details")
+          .eq("id", CATEGORIES_CONFIG_ID)
+          .maybeSingle();
+        if (data?.details) {
+          const parsed = JSON.parse(data.details);
+          if (Array.isArray(parsed?.categories)) return parsed.categories as string[];
+          if (Array.isArray(parsed)) return parsed as string[];
+        }
+        return null as string[] | null;
+      },
+      60,
+      ["categories"],
+      30
+    );
+    return { success: true, categories };
+  } catch {
+    return { success: true, categories: null as string[] | null };
+  }
+});
+
+export const saveCategoriesServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      authToken: z.string().optional(),
+      categories: z.array(z.string().min(1).max(80)).min(1).max(100),
+    })
+  )
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    const cleanCategories = Array.from(new Set(data.categories.map((c) => c.trim()).filter(Boolean)));
+    if (!cleanCategories.includes("All")) cleanCategories.unshift("All");
+
+    if (!isSupabaseConfigured()) {
+      return { success: false, error: "Supabase is not configured." };
+    }
+    const client = getSupabaseAdmin();
+    if (!client) {
+      return { success: false, error: "Supabase admin client unavailable." };
+    }
+    const { error } = await client.from("audit_logs").upsert({
+      id: CATEGORIES_CONFIG_ID,
+      timestamp: new Date().toISOString(),
+      action: "CATEGORIES_CONFIG_SYNC",
+      category: "Settings",
+      details: JSON.stringify({ categories: cleanCategories }),
+      user: auth.user?.email || "Admin",
+    });
+    if (error) {
+      return { success: false, error: `Failed to save categories to database: ${error.message}` };
+    }
+    serverCache.invalidateTags("categories");
+    serverCache.invalidateKey("public:categories");
+    return { success: true, categories: cleanCategories };
+  });
+
+export const getCrmNotesServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ authToken: z.string().optional() }))
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    if (!isSupabaseConfigured()) return { success: true, notes: {} as Record<string, string> };
+    const client = getSupabaseAdmin();
+    if (!client) return { success: true, notes: {} as Record<string, string> };
+    try {
+      const { data: row } = await client
+        .from("audit_logs")
+        .select("details")
+        .eq("id", CRM_NOTES_CONFIG_ID)
+        .maybeSingle();
+      if (row?.details) {
+        const parsed = JSON.parse(row.details);
+        if (parsed && typeof parsed === "object") {
+          return { success: true, notes: (parsed.notes || parsed) as Record<string, string> };
+        }
+      }
+    } catch {}
+    return { success: true, notes: {} as Record<string, string> };
+  });
+
+export const saveCrmNotesServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      authToken: z.string().optional(),
+      notes: z.record(z.string().max(200), z.string().max(4000)),
+    })
+  )
+  .handler(async ({ data }) => {
+    const auth = await verifyAdminSession(data.authToken);
+    if (!auth.valid) {
+      return { success: false, error: auth.error || "Unauthorized admin access." };
+    }
+    if (!isSupabaseConfigured()) {
+      return { success: false, error: "Supabase is not configured." };
+    }
+    const client = getSupabaseAdmin();
+    if (!client) {
+      return { success: false, error: "Supabase admin client unavailable." };
+    }
+    const { error } = await client.from("audit_logs").upsert({
+      id: CRM_NOTES_CONFIG_ID,
+      timestamp: new Date().toISOString(),
+      action: "CRM_NOTES_SYNC",
+      category: "Settings",
+      details: JSON.stringify({ notes: data.notes }),
+      user: auth.user?.email || "Admin",
+    });
+    if (error) {
+      return { success: false, error: `Failed to save customer note to database: ${error.message}` };
+    }
+    return { success: true, notes: data.notes };
   });

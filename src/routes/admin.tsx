@@ -99,6 +99,7 @@ import { adminLoginServerFn, verifyAdminStatusServerFn } from "@/lib/api/auth.se
 import { getCacheStatsServerFn, purgeServerCacheFn } from "@/lib/api/cache.server";
 import { getEmailConfigServerFn, saveEmailConfigServerFn, testEmailServerFn } from "@/lib/api/email.server";
 import { resendOrderNotificationServerFn } from "@/lib/api/orders.server";
+import { getCrmNotesServerFn, saveCrmNotesServerFn } from "@/lib/api/settings.server";
 import {
   getJobApplicationsServerFn,
   updateJobApplicationStatusServerFn,
@@ -2617,6 +2618,23 @@ function AdminDashboard() {
     }
   });
   const [crmNoteDraft, setCrmNoteDraft] = useState("");
+  const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
+    if (!token) return;
+    getCrmNotesServerFn({ data: { authToken: token } })
+      .then((res) => {
+        if (res?.success && res.notes) {
+          setCustomerNotes(res.notes);
+          try {
+            localStorage.setItem("mshaies_crm_notes", JSON.stringify(res.notes));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated]);
 
   // Job Vacancies & Candidate Applications State & Handlers
   const [jobsSubTab, setJobsSubTab] = useState<"vacancies" | "applications">("vacancies");
@@ -3130,7 +3148,7 @@ function AdminDashboard() {
     }
   };
 
-  const handleCreateCoupon = (e: React.FormEvent) => {
+  const handleCreateCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCoupon.code.trim()) {
       toast.error("Please enter a coupon code.");
@@ -3154,7 +3172,8 @@ function AdminDashboard() {
         ? `Flat ₨ ${Number(newCoupon.value).toLocaleString()} OFF Order`
         : "Free Nationwide Shipping";
 
-    addCoupon({
+    const toastId = toast.loading("Saving coupon to database...");
+    const res = await addCoupon({
       code: newCoupon.code.toUpperCase().trim(),
       type: newCoupon.type,
       value: newCoupon.type === "shipping" ? 0 : Number(newCoupon.value),
@@ -3165,7 +3184,12 @@ function AdminDashboard() {
       isActive: true,
     });
 
-    toast.success(`Promo code ${newCoupon.code.toUpperCase()} generated and live!`);
+    if (!res.success) {
+      toast.error(res.error || "Could not save coupon to database.", { id: toastId });
+      return;
+    }
+
+    toast.success(`Your changes are saved! Promo code ${newCoupon.code.toUpperCase()} is live in the database.`, { id: toastId });
     setNewCoupon({
       code: "",
       type: "percent",
@@ -3177,7 +3201,7 @@ function AdminDashboard() {
     });
   };
 
-  const handleSaveEditedCoupon = (e: React.FormEvent) => {
+  const handleSaveEditedCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCoupon) return;
     if (!editingCoupon.code.trim()) {
@@ -3202,7 +3226,8 @@ function AdminDashboard() {
         ? `Flat ₨ ${Number(editingCoupon.value).toLocaleString()} OFF Order`
         : "Free Nationwide Shipping";
 
-    updateCoupon(editingCoupon.id, {
+    const toastId = toast.loading("Saving coupon changes to database...");
+    const res = await updateCoupon(editingCoupon.id, {
       code: editingCoupon.code.toUpperCase().trim(),
       type: editingCoupon.type,
       value: editingCoupon.type === "shipping" ? 0 : Number(editingCoupon.value),
@@ -3213,15 +3238,22 @@ function AdminDashboard() {
       isActive: editingCoupon.isActive,
     });
 
-    toast.success(`Coupon ${editingCoupon.code.toUpperCase()} updated successfully!`);
+    if (!res.success) {
+      toast.error(res.error || "Could not update coupon in database.", { id: toastId });
+      return;
+    }
+
+    toast.success(`Your changes are saved! Coupon ${editingCoupon.code.toUpperCase()} updated in database.`, { id: toastId });
     setEditingCoupon(null);
   };
 
-  const handleGenerateVIPBatch = () => {
+  const handleGenerateVIPBatch = async () => {
     const prefixes = ["VIP", "EID", "LUXE", "MAISON"];
+    const toastId = toast.loading("Saving 5 VIP vouchers to database...");
+    let savedCount = 0;
     for (let i = 0; i < 5; i++) {
       const code = `${prefixes[Math.floor(Math.random() * prefixes.length)]}-${Math.floor(1000 + Math.random() * 9000)}`;
-      addCoupon({
+      const res = await addCoupon({
         code,
         type: "percent",
         value: 20,
@@ -3231,8 +3263,15 @@ function AdminDashboard() {
         description: "Single-Use 20% OFF VIP Voucher",
         isActive: true,
       });
+      if (res.success) savedCount++;
     }
-    toast.success("Generated 5 unique single-use VIP vouchers!");
+    if (savedCount === 5) {
+      toast.success("Your changes are saved! Generated 5 unique single-use VIP vouchers in database.", { id: toastId });
+    } else if (savedCount > 0) {
+      toast.warning(`Saved ${savedCount} of 5 VIP vouchers. Please try again for the rest.`, { id: toastId });
+    } else {
+      toast.error("Could not save VIP vouchers to database. Please re-sign in and try again.", { id: toastId });
+    }
   };
 
   // Export Orders as CSV
@@ -3320,18 +3359,23 @@ function AdminDashboard() {
   };
 
   // Dispatch Confirmation & Auto WhatsApp Notification Trigger
-  const handleConfirmDispatch = (e: React.FormEvent) => {
+  const handleConfirmDispatch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!dispatchOrder) return;
 
-    updateOrderStatus(
+    const toastId = toast.loading(`Saving dispatch for Order #${dispatchOrder.id}...`);
+    const res = await updateOrderStatus(
       dispatchOrder.id,
       "Dispatched",
       courierNameInput,
       trackingNumberInput.trim()
     );
+    if (!res.success) {
+      toast.error(res.error || "Could not save dispatch status to database.", { id: toastId });
+      return;
+    }
 
-    toast.success(`Order #${dispatchOrder.id} dispatched via ${courierNameInput}!`);
+    toast.success(`Your changes are saved! Order #${dispatchOrder.id} dispatched via ${courierNameInput}.`, { id: toastId });
 
     const cleanPhone = dispatchOrder.phone.replace(/[^0-9]/g, "");
     const formattedPhone = cleanPhone.startsWith("0") ? "92" + cleanPhone.slice(1) : cleanPhone;
@@ -4480,8 +4524,33 @@ function AdminDashboard() {
                                   <input
                                     type="number"
                                     min={0}
-                                    value={p.stock}
-                                    onChange={(e) => updateStock(p.id, parseInt(e.target.value) || 0)}
+                                    value={stockDrafts[p.id] ?? String(p.stock)}
+                                    onChange={(e) =>
+                                      setStockDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                                    }
+                                    onBlur={async () => {
+                                      const raw = stockDrafts[p.id];
+                                      if (raw === undefined) return;
+                                      const parsed = Math.max(0, parseInt(raw, 10) || 0);
+                                      setStockDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[p.id];
+                                        return next;
+                                      });
+                                      if (parsed === p.stock) return;
+                                      const toastId = toast.loading(`Saving stock for ${p.name}...`);
+                                      const res = await updateStock(p.id, parsed);
+                                      if (!res.success) {
+                                        toast.error(res.error || "Could not save stock update to database.", { id: toastId });
+                                      } else {
+                                        toast.success(`Your changes are saved! ${p.name} stock set to ${parsed}.`, { id: toastId });
+                                      }
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      }
+                                    }}
                                     className="w-18 px-2.5 py-1.5 rounded-xl border border-border bg-background text-ink font-semibold focus:border-gold focus:outline-none text-xs text-center"
                                   />
                                   <span className="text-muted-foreground text-[11px] font-medium">
@@ -4513,9 +4582,15 @@ function AdminDashboard() {
                                   {(isWatch ? [1, 5, 10] : [5, 10, 25]).map((qty) => (
                                     <button
                                       key={qty}
-                                      onClick={() => {
-                                        updateStock(p.id, (p.stock || 0) + qty);
-                                        toast.success(`Added +${qty} to ${p.name}`);
+                                      onClick={async () => {
+                                        const nextStock = (p.stock || 0) + qty;
+                                        const toastId = toast.loading(`Saving +${qty} stock for ${p.name}...`);
+                                        const res = await updateStock(p.id, nextStock);
+                                        if (!res.success) {
+                                          toast.error(res.error || "Could not save stock to database.", { id: toastId });
+                                        } else {
+                                          toast.success(`Your changes are saved! Added +${qty} to ${p.name} (now ${nextStock}).`, { id: toastId });
+                                        }
                                       }}
                                       className="px-2 py-1 rounded-lg border border-border/80 bg-background hover:bg-gold hover:text-ink text-[10px] font-bold transition-colors cursor-pointer"
                                     >
@@ -5708,9 +5783,14 @@ function AdminDashboard() {
                           </td>
                           <td className="py-4 px-5">
                             <button
-                              onClick={() => {
-                                toggleCoupon(c.id);
-                                toast.success(`Coupon ${c.code} status updated.`);
+                              onClick={async () => {
+                                const toastId = toast.loading(`Saving coupon ${c.code}...`);
+                                const res = await toggleCoupon(c.id);
+                                if (!res.success) {
+                                  toast.error(res.error || "Could not update coupon in database.", { id: toastId });
+                                } else {
+                                  toast.success(`Your changes are saved! Coupon ${c.code} status updated.`, { id: toastId });
+                                }
                               }}
                               className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition-colors cursor-pointer ${
                                 c.isActive
@@ -5731,9 +5811,14 @@ function AdminDashboard() {
                                 <Edit3 className="size-4" />
                               </button>
                               <button
-                                onClick={() => {
-                                  deleteCoupon(c.id);
-                                  toast.success(`Deleted coupon ${c.code}`);
+                                onClick={async () => {
+                                  const toastId = toast.loading(`Deleting coupon ${c.code}...`);
+                                  const res = await deleteCoupon(c.id);
+                                  if (!res.success) {
+                                    toast.error(res.error || "Could not delete coupon from database.", { id: toastId });
+                                  } else {
+                                    toast.success(`Your changes are saved! Deleted coupon ${c.code}.`, { id: toastId });
+                                  }
                                 }}
                                 className="text-muted-foreground hover:text-destructive p-1.5 rounded-lg hover:bg-destructive/10 transition-colors cursor-pointer"
                                 title="Delete Coupon"
@@ -5979,9 +6064,14 @@ function AdminDashboard() {
                             {o.paymentStatus === "Verification Required" && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  updatePaymentStatus(o.id, "Paid");
-                                  toast.success(`Order #${o.id} payment verified and marked as Paid!`);
+                                onClick={async () => {
+                                  const toastId = toast.loading(`Saving payment verification for #${o.id}...`);
+                                  const res = await updatePaymentStatus(o.id, "Paid");
+                                  if (!res.success) {
+                                    toast.error(res.error || "Could not save payment status to database.", { id: toastId });
+                                  } else {
+                                    toast.success(`Your changes are saved! Order #${o.id} marked as Paid.`, { id: toastId });
+                                  }
                                 }}
                                 className="mt-1.5 px-2 py-0.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[9px] uppercase tracking-wider flex items-center gap-1 transition-colors shadow-xs"
                               >
@@ -5993,16 +6083,22 @@ function AdminDashboard() {
                           <td className="py-4 px-5">
                             <select
                               value={o.orderStatus}
-                              onChange={(e) => {
+                              onChange={async (e) => {
                                 const nextStatus = e.target.value as Order["orderStatus"];
-                                updateOrderStatus(o.id, nextStatus);
+                                const toastId = toast.loading(`Saving Order #${o.id} status (${nextStatus})...`);
+                                const res = await updateOrderStatus(o.id, nextStatus);
+                                if (!res.success) {
+                                  toast.error(res.error || "Could not save order status to database.", { id: toastId });
+                                  return;
+                                }
                                 if (nextStatus === "Cancelled" || nextStatus === "Returned") {
-                                  toast.info(
-                                    `Order ${o.id} marked as ${nextStatus} — product stock automatically restored & excluded from revenue.`
+                                  toast.success(
+                                    `Your changes are saved! Order ${o.id} marked as ${nextStatus} — stock restored & excluded from revenue.`,
+                                    { id: toastId }
                                   );
                                   setTimeout(() => refreshDataFromServer(true), 800);
                                 } else {
-                                  toast.success(`Updated order ${o.id} status to ${nextStatus}`);
+                                  toast.success(`Your changes are saved! Order ${o.id} status updated to ${nextStatus}.`, { id: toastId });
                                 }
                               }}
                               className={`px-2.5 py-1 rounded-full text-[10px] font-bold border cursor-pointer focus:outline-none ${
@@ -6736,13 +6832,31 @@ function AdminDashboard() {
                     />
                     <div className="flex justify-end">
                       <button
-                        onClick={() => {
+                        onClick={async () => {
+                          const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
+                          if (!token) {
+                            toast.error("Your admin session expired. Please sign in again.");
+                            return;
+                          }
+                          const prevNotes = customerNotes;
                           const updated = { ...customerNotes, [selectedCustomer.key]: crmNoteDraft };
                           setCustomerNotes(updated);
-                          if (typeof window !== "undefined") {
-                            localStorage.setItem("mshaies_crm_notes", JSON.stringify(updated));
+                          const toastId = toast.loading("Saving staff note to database...");
+                          try {
+                            const res = await saveCrmNotesServerFn({ data: { authToken: token, notes: updated } });
+                            if (!res?.success) {
+                              setCustomerNotes(prevNotes);
+                              toast.error(res?.error || "Could not save staff note to database.", { id: toastId });
+                              return;
+                            }
+                            if (typeof window !== "undefined") {
+                              localStorage.setItem("mshaies_crm_notes", JSON.stringify(updated));
+                            }
+                            toast.success(`Your changes are saved! Staff note for ${selectedCustomer.name} saved to database.`, { id: toastId });
+                          } catch (err: any) {
+                            setCustomerNotes(prevNotes);
+                            toast.error(err?.message || "Network error while saving staff note.", { id: toastId });
                           }
-                          toast.success("Updated staff note for " + selectedCustomer.name);
                         }}
                         className="px-4 py-1.5 rounded-full btn-gold text-xs font-bold shadow-xs cursor-pointer"
                       >
@@ -7280,9 +7394,14 @@ function AdminDashboard() {
                           };
                           setSettingsForm(updated);
                           setBannerPreviewKey((k) => k + 1);
-                          await updateSettings(updated);
+                          const toastId = toast.loading("Removing banner picture from database...");
+                          const res = await updateSettings(updated);
+                          if (!res.success) {
+                            toast.error(res.error || "Could not remove banner picture from database.", { id: toastId });
+                            return;
+                          }
                           await refreshDataFromServer(true);
-                          toast.info("Removed custom banner picture.");
+                          toast.success("Your changes are saved! Custom banner picture removed.", { id: toastId });
                         }}
                         className="px-3 py-1.5 rounded-xl border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold flex items-center gap-1.5 self-start sm:self-auto cursor-pointer"
                       >
@@ -9790,13 +9909,18 @@ function AdminDashboard() {
             <div className="md:col-span-1 rounded-3xl border border-border/80 bg-card p-6 space-y-4">
               <h2 className="font-serif text-xl text-ink">Add Category</h2>
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
-                  if (newCategoryName.trim()) {
-                    addCategory(newCategoryName);
-                    toast.success(`Category "${newCategoryName}" created!`);
-                    setNewCategoryName("");
+                  const name = newCategoryName.trim();
+                  if (!name) return;
+                  const toastId = toast.loading(`Saving category "${name}" to database...`);
+                  const res = await addCategory(name);
+                  if (!res.success) {
+                    toast.error(res.error || "Could not save category to database.", { id: toastId });
+                    return;
                   }
+                  toast.success(`Your changes are saved! Category "${name}" saved to database.`, { id: toastId });
+                  setNewCategoryName("");
                 }}
                 className="space-y-3"
               >
@@ -9826,9 +9950,14 @@ function AdminDashboard() {
                     <span className="font-medium text-sm text-ink">{cat}</span>
                     {cat !== "All" && (
                       <button
-                        onClick={() => {
-                          deleteCategory(cat);
-                          toast.success(`Deleted category ${cat}`);
+                        onClick={async () => {
+                          const toastId = toast.loading(`Deleting category "${cat}"...`);
+                          const res = await deleteCategory(cat);
+                          if (!res.success) {
+                            toast.error(res.error || "Could not delete category from database.", { id: toastId });
+                            return;
+                          }
+                          toast.success(`Your changes are saved! Deleted category "${cat}".`, { id: toastId });
                         }}
                         className="text-muted-foreground hover:text-destructive p-1"
                       >
@@ -12207,9 +12336,14 @@ function AdminDashboard() {
                 <div className="pt-3 flex items-center justify-between border-t border-border">
                   <button
                     type="button"
-                    onClick={() => {
-                      deleteCoupon(editingCoupon.id);
-                      toast.success(`Deleted coupon ${editingCoupon.code}`);
+                    onClick={async () => {
+                      const toastId = toast.loading(`Deleting coupon ${editingCoupon.code}...`);
+                      const res = await deleteCoupon(editingCoupon.id);
+                      if (!res.success) {
+                        toast.error(res.error || "Could not delete coupon from database.", { id: toastId });
+                        return;
+                      }
+                      toast.success(`Your changes are saved! Deleted coupon ${editingCoupon.code}.`, { id: toastId });
                       setEditingCoupon(null);
                     }}
                     className="px-4 py-2 rounded-full border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"

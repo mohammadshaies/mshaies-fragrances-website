@@ -21,6 +21,8 @@ import {
 import {
   getPublicSettingsServerFn,
   updateSettingsServerFn,
+  getCategoriesServerFn,
+  saveCategoriesServerFn,
 } from "./api/settings.server";
 import {
   getAuditLogsServerFn,
@@ -559,19 +561,19 @@ type ProductsStoreContextType = {
   addProduct: (product: Omit<Product, "id">) => Promise<{ success: boolean; error?: string; product?: Product }>;
   updateProduct: (id: string, updates: Partial<Product>) => Promise<{ success: boolean; error?: string }>;
   deleteProduct: (id: string) => Promise<{ success: boolean; error?: string }>;
-  updateStock: (id: string, newStock: number) => void;
-  addCategory: (name: string) => void;
-  deleteCategory: (name: string) => void;
+  updateStock: (id: string, newStock: number) => Promise<{ success: boolean; error?: string }>;
+  addCategory: (name: string) => Promise<{ success: boolean; error?: string }>;
+  deleteCategory: (name: string) => Promise<{ success: boolean; error?: string }>;
   // Discount Engine Methods
-  addCoupon: (coupon: Omit<Coupon, "id" | "usedCount">) => void;
-  updateCoupon: (id: string, updates: Partial<Coupon>) => void;
-  toggleCoupon: (id: string) => void;
-  deleteCoupon: (id: string) => void;
+  addCoupon: (coupon: Omit<Coupon, "id" | "usedCount">) => Promise<{ success: boolean; error?: string }>;
+  updateCoupon: (id: string, updates: Partial<Coupon>) => Promise<{ success: boolean; error?: string }>;
+  toggleCoupon: (id: string) => Promise<{ success: boolean; error?: string }>;
+  deleteCoupon: (id: string) => Promise<{ success: boolean; error?: string }>;
   validateCoupon: (code: string, subtotal: number) => ValidateCouponResult;
   // Order Methods
   placeOrder: (orderData: Omit<Order, "id" | "date">) => Promise<string>;
-  updateOrderStatus: (id: string, status: Order["orderStatus"], courier?: string, tracking?: string) => void;
-  updatePaymentStatus: (id: string, paymentStatus: Order["paymentStatus"]) => void;
+  updateOrderStatus: (id: string, status: Order["orderStatus"], courier?: string, tracking?: string) => Promise<{ success: boolean; error?: string }>;
+  updatePaymentStatus: (id: string, paymentStatus: Order["paymentStatus"]) => Promise<{ success: boolean; error?: string }>;
   updateOrderCustomerDetails: (
     id: string,
     updates: {
@@ -779,11 +781,12 @@ export function ProductsStoreProvider({
     lastSyncRef.current = now;
 
     try {
-      const [prodRes, settingsRes, reviewsRes, jobsRes] = await Promise.all([
+      const [prodRes, settingsRes, reviewsRes, jobsRes, catsRes] = await Promise.all([
         getProductsServerFn(),
         getPublicSettingsServerFn(),
         getReviewsServerFn({ data: {} }),
         getJobsServerFn(),
+        getCategoriesServerFn(),
       ]);
 
       if (prodRes.success && Array.isArray(prodRes.products)) {
@@ -836,6 +839,14 @@ export function ProductsStoreProvider({
           localStorage.setItem(STORAGE_KEYS.JOBS, JSON.stringify(jobsRes.jobs));
         } catch (e) {
           console.warn("Failed to persist jobs to localStorage:", e);
+        }
+      }
+      if (catsRes.success && Array.isArray(catsRes.categories) && catsRes.categories.length > 0) {
+        setCategories(catsRes.categories);
+        try {
+          localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(catsRes.categories));
+        } catch (e) {
+          console.warn("Failed to persist categories to localStorage:", e);
         }
       }
 
@@ -1033,21 +1044,36 @@ export function ProductsStoreProvider({
     }
   };
 
-  const updateStock = (id: string, newStock: number) => {
+  const updateStock = async (id: string, newStock: number): Promise<{ success: boolean; error?: string }> => {
     const found = products.find((p) => p.id === id);
-    setProducts((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, stock: Math.max(0, newStock) } : p))
-    );
-    addAuditLog("Stock Adjusted", "Stock", `Restocked "${found?.name || id}" to ${newStock} units`);
+    if (!found) return { success: false, error: "Product not found." };
+    const safeStock = Math.max(0, newStock);
+    const prevProducts = products;
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again to save stock." };
+    }
 
-    if (found) {
-      const token = getAdminAuthToken();
-      saveProductServerFn({
+    setProducts((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, stock: safeStock } : p))
+    );
+
+    try {
+      const res = await saveProductServerFn({
         data: {
           authToken: token,
-          product: { ...found, stock: Math.max(0, newStock) } as any,
+          product: { ...found, stock: safeStock } as any,
         },
-      }).catch((err) => console.warn("[saveProductServerFn]", err));
+      });
+      if (!res?.success) {
+        setProducts(prevProducts);
+        return { success: false, error: res?.error || "Failed to save stock update to database." };
+      }
+      addAuditLog("Stock Adjusted", "Stock", `Restocked "${found.name}" to ${safeStock} units`);
+      return { success: true };
+    } catch (err: any) {
+      setProducts(prevProducts);
+      return { success: false, error: err?.message || "Network error while saving stock." };
     }
   };
 
@@ -1111,85 +1137,163 @@ export function ProductsStoreProvider({
     return { count };
   };
 
-  const addCategory = (name: string) => {
+  const addCategory = async (name: string): Promise<{ success: boolean; error?: string }> => {
     const trimmed = name.trim();
-    if (trimmed && !categories.includes(trimmed)) {
-      setCategories((prev) => [...prev, trimmed]);
+    if (!trimmed) return { success: false, error: "Category name cannot be empty." };
+    if (categories.includes(trimmed)) {
+      return { success: false, error: `Category "${trimmed}" already exists.` };
+    }
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const prevCats = categories;
+    const nextCats = [...categories, trimmed];
+    setCategories(nextCats);
+
+    try {
+      const res = await saveCategoriesServerFn({ data: { authToken: token, categories: nextCats } });
+      if (!res?.success) {
+        setCategories(prevCats);
+        return { success: false, error: res?.error || "Failed to save category to database." };
+      }
+      if (Array.isArray(res.categories)) {
+        setCategories(res.categories);
+        try {
+          localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(res.categories));
+        } catch {}
+      }
+      addAuditLog("Category Added", "Settings", `Created store category "${trimmed}"`);
+      return { success: true };
+    } catch (err: any) {
+      setCategories(prevCats);
+      return { success: false, error: err?.message || "Network error while saving category." };
     }
   };
 
-  const deleteCategory = (name: string) => {
-    if (name === "All") return;
-    setCategories((prev) => prev.filter((c) => c !== name));
+  const deleteCategory = async (name: string): Promise<{ success: boolean; error?: string }> => {
+    if (name === "All") return { success: false, error: 'Cannot delete the default "All" category.' };
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const prevCats = categories;
+    const nextCats = categories.filter((c) => c !== name);
+    setCategories(nextCats);
+
+    try {
+      const res = await saveCategoriesServerFn({ data: { authToken: token, categories: nextCats } });
+      if (!res?.success) {
+        setCategories(prevCats);
+        return { success: false, error: res?.error || "Failed to delete category from database." };
+      }
+      if (Array.isArray(res.categories)) {
+        setCategories(res.categories);
+        try {
+          localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(res.categories));
+        } catch {}
+      }
+      addAuditLog("Category Deleted", "Settings", `Removed store category "${name}"`);
+      return { success: true };
+    } catch (err: any) {
+      setCategories(prevCats);
+      return { success: false, error: err?.message || "Network error while deleting category." };
+    }
   };
 
   // --- DISCOUNT & COUPON METHODS ---
-  const addCoupon = (newCoupon: Omit<Coupon, "id" | "usedCount">) => {
-    const id = `cpn-${Date.now().toString().slice(-5)}`;
+  const addCoupon = async (newCoupon: Omit<Coupon, "id" | "usedCount">): Promise<{ success: boolean; error?: string }> => {
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const id = `cpn-${Date.now().toString().slice(-5)}-${Math.random().toString(36).slice(2, 5)}`;
     const fullCoupon: Coupon = {
       ...newCoupon,
       id,
       code: newCoupon.code.toUpperCase().trim(),
       usedCount: 0,
     };
+    const prevCoupons = coupons;
     setCoupons((prev) => [fullCoupon, ...prev]);
+
     try {
-      localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify([fullCoupon, ...coupons]));
-    } catch {}
-
-    const token = getAdminAuthToken();
-    saveCouponServerFn({ data: { authToken: token, coupon: fullCoupon } }).catch((err) =>
-      console.warn("[saveCouponServerFn]", err)
-    );
-  };
-
-  const updateCoupon = (id: string, updates: Partial<Coupon>) => {
-    setCoupons((prev) => {
-      const updated = prev.map((c) => (c.id === id ? { ...c, ...updates } : c));
-      try {
-        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify(updated));
-      } catch {}
-      const target = updated.find((c) => c.id === id);
-      if (target) {
-        const token = getAdminAuthToken();
-        saveCouponServerFn({ data: { authToken: token, coupon: target } }).catch((err) =>
-          console.warn("[saveCouponServerFn]", err)
-        );
+      const res = await saveCouponServerFn({ data: { authToken: token, coupon: fullCoupon } });
+      if (!res?.success) {
+        setCoupons(prevCoupons);
+        return { success: false, error: res?.error || "Failed to save coupon to database." };
       }
-      return updated;
-    });
+      try {
+        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify([fullCoupon, ...prevCoupons]));
+      } catch {}
+      addAuditLog("Coupon Created", "Discount", `Created promo code "${fullCoupon.code}"`);
+      return { success: true };
+    } catch (err: any) {
+      setCoupons(prevCoupons);
+      return { success: false, error: err?.message || "Network error while saving coupon." };
+    }
   };
 
-  const toggleCoupon = (id: string) => {
-    setCoupons((prev) => {
-      const updated = prev.map((c) => (c.id === id ? { ...c, isActive: !c.isActive } : c));
-      try {
-        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify(updated));
-      } catch {}
-      const target = updated.find((c) => c.id === id);
-      if (target) {
-        const token = getAdminAuthToken();
-        saveCouponServerFn({ data: { authToken: token, coupon: target } }).catch((err) =>
-          console.warn("[saveCouponServerFn]", err)
-        );
-      }
-      return updated;
-    });
-  };
-
-  const deleteCoupon = (id: string) => {
-    setCoupons((prev) => {
-      const next = prev.filter((c) => c.id !== id);
-      try {
-        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-
+  const updateCoupon = async (id: string, updates: Partial<Coupon>): Promise<{ success: boolean; error?: string }> => {
     const token = getAdminAuthToken();
-    deleteCouponServerFn({ data: { authToken: token, id } }).catch((err) =>
-      console.warn("[deleteCouponServerFn]", err)
-    );
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const existing = coupons.find((c) => c.id === id);
+    if (!existing) return { success: false, error: "Coupon not found." };
+    const merged: Coupon = { ...existing, ...updates, id };
+    const prevCoupons = coupons;
+    const nextCoupons = coupons.map((c) => (c.id === id ? merged : c));
+    setCoupons(nextCoupons);
+
+    try {
+      const res = await saveCouponServerFn({ data: { authToken: token, coupon: merged } });
+      if (!res?.success) {
+        setCoupons(prevCoupons);
+        return { success: false, error: res?.error || "Failed to update coupon in database." };
+      }
+      try {
+        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify(nextCoupons));
+      } catch {}
+      addAuditLog("Coupon Updated", "Discount", `Updated promo code "${merged.code}"`);
+      return { success: true };
+    } catch (err: any) {
+      setCoupons(prevCoupons);
+      return { success: false, error: err?.message || "Network error while updating coupon." };
+    }
+  };
+
+  const toggleCoupon = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const existing = coupons.find((c) => c.id === id);
+    if (!existing) return { success: false, error: "Coupon not found." };
+    return updateCoupon(id, { isActive: !existing.isActive });
+  };
+
+  const deleteCoupon = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const prevCoupons = coupons;
+    const target = coupons.find((c) => c.id === id);
+    const nextCoupons = coupons.filter((c) => c.id !== id);
+    setCoupons(nextCoupons);
+
+    try {
+      const res = await deleteCouponServerFn({ data: { authToken: token, id } });
+      if (!res?.success) {
+        setCoupons(prevCoupons);
+        return { success: false, error: res?.error || "Failed to delete coupon from database." };
+      }
+      try {
+        localStorage.setItem(STORAGE_KEYS.COUPONS, JSON.stringify(nextCoupons));
+      } catch {}
+      addAuditLog("Coupon Deleted", "Discount", `Deleted promo code "${target?.code || id}"`);
+      return { success: true };
+    } catch (err: any) {
+      setCoupons(prevCoupons);
+      return { success: false, error: err?.message || "Network error while deleting coupon." };
+    }
   };
 
   const validateCoupon = (code: string, subtotal: number): ValidateCouponResult => {
@@ -1330,12 +1434,17 @@ export function ProductsStoreProvider({
     return finalOrderId;
   };
 
-  const updateOrderStatus = (
+  const updateOrderStatus = async (
     id: string,
     status: Order["orderStatus"],
     courier?: string,
     tracking?: string
-  ) => {
+  ): Promise<{ success: boolean; error?: string }> => {
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const prevOrders = orders;
     setOrders((prev) =>
       prev.map((o) =>
         o.id === id
@@ -1348,42 +1457,68 @@ export function ProductsStoreProvider({
           : o
       )
     );
-    addAuditLog(
-      "Order Dispatched", 
-      "Order", 
-      `Order #${id} marked as ${status}${tracking ? ` via ${courier || "Courier"} (Tracking: ${tracking})` : ""}`
-    );
 
-    const token = getAdminAuthToken();
-    updateOrderStatusServerFn({
-      data: {
-        id,
-        status,
-        courierName: courier,
-        trackingNumber: tracking,
-        authToken: token,
-      },
-    }).catch((err) => console.warn("[updateOrderStatusServerFn]", err));
+    try {
+      const res = await updateOrderStatusServerFn({
+        data: {
+          id,
+          status,
+          courierName: courier,
+          trackingNumber: tracking,
+          authToken: token,
+        },
+      });
+      if (!res?.success) {
+        setOrders(prevOrders);
+        return { success: false, error: res?.error || "Failed to save order status to database." };
+      }
+      addAuditLog(
+        "Order Status Updated",
+        "Order",
+        `Order #${id} marked as ${status}${tracking ? ` via ${courier || "Courier"} (Tracking: ${tracking})` : ""}`
+      );
+      return { success: true };
+    } catch (err: any) {
+      setOrders(prevOrders);
+      return { success: false, error: err?.message || "Network error while saving order status." };
+    }
   };
 
-  const updatePaymentStatus = (id: string, paymentStatus: Order["paymentStatus"]) => {
+  const updatePaymentStatus = async (
+    id: string,
+    paymentStatus: Order["paymentStatus"]
+  ): Promise<{ success: boolean; error?: string }> => {
+    const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again." };
+    }
+    const prevOrders = orders;
     setOrders((prev) =>
       prev.map((o) => (o.id === id ? { ...o, paymentStatus } : o))
     );
-    addAuditLog(
-      "Payment Verified",
-      "Order",
-      `Order #${id} payment status updated to "${paymentStatus}"`
-    );
 
-    const token = getAdminAuthToken();
-    updatePaymentStatusServerFn({
-      data: {
-        id,
-        paymentStatus,
-        authToken: token,
-      },
-    }).catch((err) => console.warn("[updatePaymentStatusServerFn]", err));
+    try {
+      const res = await updatePaymentStatusServerFn({
+        data: {
+          id,
+          paymentStatus,
+          authToken: token,
+        },
+      });
+      if (!res?.success) {
+        setOrders(prevOrders);
+        return { success: false, error: res?.error || "Failed to save payment status to database." };
+      }
+      addAuditLog(
+        "Payment Verified",
+        "Order",
+        `Order #${id} payment status updated to "${paymentStatus}"`
+      );
+      return { success: true };
+    } catch (err: any) {
+      setOrders(prevOrders);
+      return { success: false, error: err?.message || "Network error while saving payment status." };
+    }
   };
 
   const getOrder = (id: string) => {
@@ -1443,18 +1578,14 @@ export function ProductsStoreProvider({
 
   // --- STORE SETTINGS & DATA BACKUP ---
   const updateSettings = async (updates: Partial<StoreSettings>): Promise<{ success: boolean; error?: string }> => {
-    setSettings((prev) => {
-      const merged = { ...prev, ...updates };
-      try {
-        localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
-      } catch (e) {
-        console.warn("Failed to persist settings to localStorage:", e);
-      }
-      return merged;
-    });
-    addAuditLog("Settings Saved", "Settings", "Store parameters, shipping rates, or banner configurations updated.");
-
     const token = getAdminAuthToken();
+    if (!token) {
+      return { success: false, error: "Admin session expired. Please sign in again to save changes." };
+    }
+    const prevSettings = settings;
+    const merged = { ...settings, ...updates };
+    setSettings(merged);
+
     try {
       const res = await updateSettingsServerFn({
         data: {
@@ -1462,12 +1593,20 @@ export function ProductsStoreProvider({
           settings: updates,
         },
       });
-      if (!res.success) {
-        console.warn("[updateSettingsServerFn] Server rejected settings update:", res.error);
-        return { success: false, error: res.error || "Failed to update settings in Supabase database." };
+      if (!res?.success) {
+        setSettings(prevSettings);
+        console.warn("[updateSettingsServerFn] Server rejected settings update:", res?.error);
+        return { success: false, error: res?.error || "Failed to update settings in Supabase database." };
       }
+      try {
+        localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
+      } catch (e) {
+        console.warn("Failed to persist settings to localStorage:", e);
+      }
+      addAuditLog("Settings Saved", "Settings", "Store parameters, shipping rates, or banner configurations updated.");
       return { success: true };
     } catch (err: any) {
+      setSettings(prevSettings);
       console.warn("[updateSettingsServerFn] Exception:", err);
       return { success: false, error: err?.message || "Network exception saving settings to database." };
     }
