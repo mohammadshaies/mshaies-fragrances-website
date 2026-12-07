@@ -2622,6 +2622,8 @@ function AdminDashboard() {
   const [jobsSubTab, setJobsSubTab] = useState<"vacancies" | "applications">("vacancies");
   const [jobApplications, setJobApplications] = useState<StoredJobApplication[]>([]);
   const [loadingJobApplications, setLoadingJobApplications] = useState(false);
+  const [updatingAppId, setUpdatingAppId] = useState<string | null>(null);
+  const [applicationStatusFilter, setApplicationStatusFilter] = useState<"All" | StoredJobApplication["status"]>("All");
   const [showAddJobModal, setShowAddJobModal] = useState(false);
 
   const loadJobApplications = async () => {
@@ -2651,45 +2653,72 @@ function AdminDashboard() {
     status: StoredJobApplication["status"]
   ) => {
     const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
-    if (!token) return;
+    if (!token) {
+      toast.error("Your admin session expired. Please sign out and sign in again.");
+      return;
+    }
     const prev = jobApplications;
+    setUpdatingAppId(applicationId);
     setJobApplications((list) => list.map((a) => (a.id === applicationId ? { ...a, status } : a)));
-    const res = await updateJobApplicationStatusServerFn({
-      data: { authToken: token, applicationId, status },
-    });
-    if (!res?.success) {
-      setJobApplications(prev);
-      toast.error(res?.error || "Could not update application status.");
-    } else {
-      if (Array.isArray(res.applications)) setJobApplications(res.applications);
-      if (status === "Shortlisted") {
-        if (res.emailSent) {
-          toast.success("Candidate shortlisted & interview invitation email sent!");
-        } else if (res.emailError) {
-          toast.warning(`Candidate marked as Shortlisted, but email failed: ${res.emailError}`);
-        } else {
-          toast.success("Candidate marked as Shortlisted.");
-        }
+    const toastId = toast.loading(
+      status === "Shortlisted"
+        ? "Saving Shortlisted status & sending interview email..."
+        : `Saving status (${status})...`
+    );
+    try {
+      const res = await updateJobApplicationStatusServerFn({
+        data: { authToken: token, applicationId, status },
+      });
+      if (!res?.success) {
+        setJobApplications(prev);
+        toast.error(res?.error || "Could not save status to database. Please re-sign in and try again.", { id: toastId });
       } else {
-        toast.success(`Candidate marked as ${status}.`);
+        if (Array.isArray(res.applications)) setJobApplications(res.applications);
+        if (status === "Shortlisted") {
+          if (res.emailSent) {
+            toast.success("Saved! Candidate shortlisted & interview invitation email sent.", { id: toastId });
+          } else if (res.emailError) {
+            toast.warning(`Saved as Shortlisted, but email failed: ${res.emailError}`, { id: toastId });
+          } else {
+            toast.success("Saved! Candidate marked as Shortlisted.", { id: toastId });
+          }
+        } else {
+          toast.success(`Saved! Candidate marked as ${status}.`, { id: toastId });
+        }
       }
+    } catch (err: any) {
+      setJobApplications(prev);
+      toast.error(err?.message || "Network error while saving status. Please refresh and try again.", { id: toastId });
+    } finally {
+      setUpdatingAppId(null);
     }
   };
 
   const handleDeleteApplication = async (applicationId: string) => {
     const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("mshaies_admin_token") : null;
-    if (!token) return;
+    if (!token) {
+      toast.error("Your admin session expired. Please sign out and sign in again.");
+      return;
+    }
     const prev = jobApplications;
+    setUpdatingAppId(applicationId);
     setJobApplications((list) => list.filter((a) => a.id !== applicationId));
-    const res = await deleteJobApplicationServerFn({
-      data: { authToken: token, applicationId },
-    });
-    if (!res?.success) {
+    try {
+      const res = await deleteJobApplicationServerFn({
+        data: { authToken: token, applicationId },
+      });
+      if (!res?.success) {
+        setJobApplications(prev);
+        toast.error(res?.error || "Could not delete application.");
+      } else {
+        if (Array.isArray(res.applications)) setJobApplications(res.applications);
+        toast.success("Application deleted.");
+      }
+    } catch (err: any) {
       setJobApplications(prev);
-      toast.error(res?.error || "Could not delete application.");
-    } else {
-      if (Array.isArray(res.applications)) setJobApplications(res.applications);
-      toast.success("Application deleted.");
+      toast.error(err?.message || "Network error while deleting application.");
+    } finally {
+      setUpdatingAppId(null);
     }
   };
   const [editingJob, setEditingJob] = useState<JobPosting | null>(null);
@@ -9967,8 +9996,37 @@ function AdminDashboard() {
                     </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-4">
-                    {jobApplications.map((app) => {
+                  <div className="space-y-4">
+                    {/* Filter Pills by Hiring Status */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(["All", "New", "Reviewed", "Shortlisted", "Hired", "Rejected"] as const).map((st) => {
+                        const count =
+                          st === "All"
+                            ? jobApplications.length
+                            : jobApplications.filter((a) => a.status === st).length;
+                        const active = applicationStatusFilter === st;
+                        return (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setApplicationStatusFilter(st)}
+                            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
+                              active
+                                ? "bg-ink text-gold border-gold/60 shadow-xs"
+                                : "bg-card text-muted-foreground border-border hover:text-ink hover:border-gold/40"
+                            }`}
+                          >
+                            {st} ({count})
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-4">
+                    {(applicationStatusFilter === "All"
+                      ? jobApplications
+                      : jobApplications.filter((a) => a.status === applicationStatusFilter)
+                    ).map((app) => {
                       const digits = app.phone.replace(/[^0-9]/g, "");
                       const waPhone = digits.startsWith("0") ? `92${digits.slice(1)}` : digits;
                       const waLink = `https://wa.me/${waPhone}?text=${encodeURIComponent(
@@ -10011,13 +10069,14 @@ function AdminDashboard() {
                             <div className="flex items-center gap-2 shrink-0">
                               <select
                                 value={app.status}
+                                disabled={updatingAppId === app.id}
                                 onChange={(e) =>
                                   handleUpdateApplicationStatus(
                                     app.id,
                                     e.target.value as StoredJobApplication["status"]
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-semibold text-ink focus:border-gold focus:outline-none cursor-pointer"
+                                className="px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-semibold text-ink focus:border-gold focus:outline-none cursor-pointer disabled:opacity-50"
                               >
                                 <option value="New">New</option>
                                 <option value="Reviewed">Reviewed</option>
@@ -10090,6 +10149,7 @@ function AdminDashboard() {
                         </div>
                       );
                     })}
+                    </div>
                   </div>
                 )}
               </div>
