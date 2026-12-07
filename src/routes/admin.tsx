@@ -2662,7 +2662,17 @@ function AdminDashboard() {
       toast.error(res?.error || "Could not update application status.");
     } else {
       if (Array.isArray(res.applications)) setJobApplications(res.applications);
-      toast.success(`Candidate marked as ${status}.`);
+      if (status === "Shortlisted") {
+        if (res.emailSent) {
+          toast.success("Candidate shortlisted & interview invitation email sent!");
+        } else if (res.emailError) {
+          toast.warning(`Candidate marked as Shortlisted, but email failed: ${res.emailError}`);
+        } else {
+          toast.success("Candidate marked as Shortlisted.");
+        }
+      } else {
+        toast.success(`Candidate marked as ${status}.`);
+      }
     }
   };
 

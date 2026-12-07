@@ -455,6 +455,95 @@ export const getJobApplicationsServerFn = createServerFn({ method: "POST" })
     return { success: true, applications };
   });
 
+function escapeHtml(text: string): string {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function generateShortlistInterviewEmailHtml(app: StoredJobApplication): string {
+  const safeName = escapeHtml(app.name);
+  const safePosition = escapeHtml(app.position);
+  const waConfirmUrl = `https://wa.me/923390001829?text=${encodeURIComponent(
+    `Assalam-o-Alaikum M.shaies Team! My name is ${app.name}. I received the interview shortlist email for the ${app.position} role and would like to confirm my availability.`
+  )}`;
+
+  return `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Shortlisted for Interview — M.shaies Fragrances</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f7f5f0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1c1917;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color: #f7f5f0; padding: 30px 10px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" style="max-width: 600px; background-color: #ffffff; border-radius: 16px; border: 1px solid #d4af37; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.06);">
+          <tr>
+            <td style="background-color: #12100e; padding: 32px 30px; text-align: center; border-bottom: 3px solid #d4af37;">
+              <h1 style="margin: 0; font-family: Georgia, serif; font-size: 26px; letter-spacing: 3px; color: #f5eedc; text-transform: uppercase;">M.SHAIES</h1>
+              <p style="margin: 6px 0 0; font-size: 11px; letter-spacing: 2px; color: #d4af37; text-transform: uppercase;">Haute Parfumerie · Careers &amp; Talent</p>
+              <div style="margin-top: 16px; display: inline-block; padding: 5px 16px; background-color: rgba(212,175,55,0.16); border: 1px solid #d4af37; border-radius: 20px;">
+                <span style="font-size: 11px; font-weight: bold; letter-spacing: 1px; color: #d4af37; text-transform: uppercase;">Interview Shortlist Invitation</span>
+              </div>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding: 30px 30px 20px;">
+              <h2 style="margin: 0 0 12px; font-family: Georgia, serif; font-size: 21px; color: #111;">
+                Assalam-o-Alaikum, ${safeName}!
+              </h2>
+              <p style="margin: 0 0 14px; font-size: 14px; line-height: 1.7; color: #44403c;">
+                Congratulations! We are pleased to inform you that your application for the <strong style="color: #111;">${safePosition}</strong> position at <strong>M.shaies Fragrances</strong> has been <strong style="color: #15803d;">shortlisted for an interview</strong>.
+              </p>
+              <p style="margin: 0; font-size: 14px; line-height: 1.7; color: #57534e;">
+                Our team was impressed with your profile and would love to speak with you about joining the Maison.
+              </p>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding: 0 30px 24px;">
+              <div style="background-color: #faf7f2; border: 1px solid #e8e2d5; border-radius: 12px; padding: 18px 20px;">
+                <p style="margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #b45309; font-weight: bold;">Next Steps</p>
+                <p style="margin: 0; font-size: 13px; line-height: 1.6; color: #292524;">
+                  Our hiring team will reach out to you shortly via WhatsApp or Email to schedule your interview date and time. You can also reply directly to this email or message us on WhatsApp below to share your preferred availability.
+                </p>
+              </div>
+            </td>
+          </tr>
+
+          <tr>
+            <td align="center" style="padding: 0 30px 32px;">
+              <a href="${waConfirmUrl}" target="_blank" style="display: inline-block; padding: 13px 28px; background-color: #d4af37; color: #12100e; font-size: 12px; font-weight: bold; letter-spacing: 1.2px; text-transform: uppercase; text-decoration: none; border-radius: 30px; box-shadow: 0 4px 15px rgba(212,175,55,0.35);">
+                Confirm Interview Availability on WhatsApp ↗
+              </a>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="background-color: #faf7f2; border-top: 1px solid #e8e2d5; padding: 22px 30px; text-align: center; font-size: 11px; color: #78716c; line-height: 1.6;">
+              <p style="margin: 0 0 4px;"><strong>M.shaies Haute Parfumerie</strong> · Hiring Desk</p>
+              <p style="margin: 0;">
+                WhatsApp: <a href="https://wa.me/923390001829" style="color: #15803d; font-weight: bold; text-decoration: none;">+92 339 0001829</a> · Email: <a href="mailto:m.shaiesfragrances@gmail.com" style="color: #1c1917; text-decoration: none;">m.shaiesfragrances@gmail.com</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+  `;
+}
+
 export const updateJobApplicationStatusServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -470,22 +559,67 @@ export const updateJobApplicationStatusServerFn = createServerFn({ method: "POST
     }
     const user = auth.user?.email || "Staff Admin";
     const existing = await readApplicationsFromSupabase();
-    let found = false;
+    let targetApp: StoredJobApplication | null = null;
+    let previousStatus: StoredJobApplication["status"] | null = null;
+
     const next = existing.map((a) => {
       if (a.id === data.applicationId) {
-        found = true;
-        return { ...a, status: data.status };
+        previousStatus = a.status;
+        targetApp = { ...a, status: data.status };
+        return targetApp;
       }
       return a;
     });
-    if (!found) {
+    if (!targetApp) {
       return { success: false, error: "Application not found." };
     }
     const saved = await persistApplicationsToSupabase(next, user);
     if (!saved.ok) {
       return { success: false, error: saved.error || "Failed to update application status." };
     }
-    return { success: true, applications: next };
+
+    // Automatically email candidate when newly marked as Shortlisted
+    let emailSent = false;
+    let emailError: string | undefined;
+    const updatedApp = targetApp as StoredJobApplication;
+
+    if (
+      data.status === "Shortlisted" &&
+      previousStatus !== "Shortlisted" &&
+      updatedApp.email &&
+      updatedApp.email.includes("@")
+    ) {
+      try {
+        const mailRes = await sendEmailMessage({
+          to: updatedApp.email.trim(),
+          subject: `✨ Congratulations! You're Shortlisted for an Interview — ${updatedApp.position} at M.shaies Fragrances`,
+          html: generateShortlistInterviewEmailHtml(updatedApp),
+        });
+        emailSent = mailRes.sent;
+        if (!mailRes.sent) {
+          emailError = mailRes.error || "Failed to dispatch shortlist email.";
+        }
+        try {
+          const client = getSupabaseAdmin();
+          if (client) {
+            await client.from("audit_logs").insert({
+              id: `log-shortlist-${Date.now()}`,
+              timestamp: new Date().toISOString(),
+              action: mailRes.sent ? "Interview Shortlist Email Sent" : "Interview Shortlist Email Failed",
+              category: "System",
+              details: `Candidate ${updatedApp.name} (${updatedApp.email}) shortlisted for "${updatedApp.position}" — ${
+                mailRes.sent ? `Email sent via ${mailRes.method}` : `Email error: ${emailError}`
+              }`,
+              user,
+            });
+          }
+        } catch {}
+      } catch (err: any) {
+        emailError = err?.message || "Unexpected error while sending shortlist email.";
+      }
+    }
+
+    return { success: true, applications: next, emailSent, emailError };
   });
 
 export const deleteJobApplicationServerFn = createServerFn({ method: "POST" })
